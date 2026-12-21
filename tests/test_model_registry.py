@@ -680,6 +680,41 @@ class _MockStorage:
 
 
 class TestLoadModelRegistryWithDB:
+    def test_wildcard_config_discovers_live_models(self) -> None:
+        fake_cfg = {
+            "models": {
+                "litellm": {
+                    "model": "*",
+                    "discover": True,
+                    "provider": "openai-compatible",
+                    "base_url": "http://litellm:4000/v1",
+                    "api_key": "sk-test",
+                    "context_window": 32000,
+                }
+            },
+            "model": {"default": "new-live-model"},
+        }
+        probe = {
+            "reachable": True,
+            "available_models": ["new-live-model", "other-live-model"],
+            "error": None,
+        }
+        with (
+            patch("turnstone.core.model_registry.load_config", return_value=fake_cfg),
+            patch("turnstone.core.model_registry.probe_model_endpoint", return_value=probe) as mock,
+        ):
+            reg = load_model_registry()
+
+        assert reg.list_aliases() == ["new-live-model", "other-live-model"]
+        assert reg.get_config("new-live-model").model == "new-live-model"
+        assert reg.get_config("other-live-model").base_url == "http://litellm:4000/v1"
+        mock.assert_called_once_with(
+            "openai-compatible",
+            "http://litellm:4000/v1",
+            "sk-test",
+            static_table=False,
+        )
+
     def test_db_models_loaded(self) -> None:
         """DB model definitions are loaded into the registry."""
         storage = _MockStorage(

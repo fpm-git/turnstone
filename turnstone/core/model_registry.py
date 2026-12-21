@@ -1709,6 +1709,55 @@ def load_model_registry(
     cfg = load_config()
     models_section: dict[str, Any] = cfg.get("models", {})
     model_section: dict[str, Any] = cfg.get("model", {})
+    if isinstance(models_section, dict):
+        discovered_sections: dict[str, Any] = {}
+        static_sections: dict[str, Any] = {}
+        for alias, entry in models_section.items():
+            if (
+                not isinstance(entry, dict)
+                or not bool(entry.get("discover"))
+                or str(entry.get("model") or "").strip() != "*"
+            ):
+                static_sections[alias] = entry
+                continue
+            discovery_base_url = _resolve_env_vars(entry.get("base_url", base_url))
+            discovery_provider = _resolve_openai_provider(
+                entry.get("provider", "openai"), discovery_base_url
+            )
+            discovery_key = _materialize_row_key(
+                alias,
+                entry.get("api_key", api_key),
+                source="config",
+                skipped={},
+                retryable=set(),
+            )
+            if discovery_key is None or not discovery_base_url:
+                log.warning("Model discovery entry '%s' is missing a base URL or key", alias)
+                continue
+            result = probe_model_endpoint(
+                discovery_provider,
+                discovery_base_url,
+                discovery_key,
+                static_table=False,
+            )
+            available = result.get("available_models") or []
+            if not result.get("reachable") or not available:
+                log.warning(
+                    "Model discovery entry '%s' failed: %s",
+                    alias,
+                    result.get("error") or "endpoint returned no models",
+                )
+                continue
+            for model_id in available:
+                model_id = str(model_id).strip()
+                if not model_id:
+                    continue
+                discovered_sections[model_id] = {
+                    **entry,
+                    "model": model_id,
+                    "discover": False,
+                }
+        models_section = {**discovered_sections, **static_sections}
     if "fallback" in model_section and "fallback" not in _REMOVED_MODEL_KEYS_WARNED:
         _REMOVED_MODEL_KEYS_WARNED.add("fallback")
         log.warning(

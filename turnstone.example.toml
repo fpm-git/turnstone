@@ -51,6 +51,16 @@
 # max_concurrency = 1          # Per-process generation cap for this alias; 0 = unlimited.
 #                              # For llama.cpp, start with its usable -np slot count.
 #
+# OpenAI-compatible gateways such as LiteLLM can instead publish their catalog.
+# Every model returned by GET /v1/models becomes an alias on registry reload.
+# Explicit [models.*] entries override discovered aliases with the same name.
+# [models.gateway]
+# model = "*"
+# discover = true
+# provider = "openai-compatible"
+# base_url = "http://gateway:4000/v1"
+# api_key = "${GATEWAY_API_KEY}"
+#
 # [models.local.capabilities]
 # supports_vision = false
 # supports_web_search = false
