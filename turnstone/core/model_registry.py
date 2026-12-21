@@ -1741,6 +1741,7 @@ def load_model_registry(
                 static_table=False,
             )
             available = result.get("available_models") or []
+            context_windows = result.get("context_windows") or {}
             if not result.get("reachable") or not available:
                 log.warning(
                     "Model discovery entry '%s' failed: %s",
@@ -1756,6 +1757,7 @@ def load_model_registry(
                     **entry,
                     "model": model_id,
                     "discover": False,
+                    "context_window": context_windows.get(model_id, entry.get("context_window", 0)),
                 }
         models_section = {**discovered_sections, **static_sections}
     if "fallback" in model_section and "fallback" not in _REMOVED_MODEL_KEYS_WARNED:
@@ -2311,6 +2313,43 @@ def _extract_context_window(model_obj: Any, provider: str) -> int | None:
     return None
 
 
+def _probe_litellm_context_windows(
+    base_url: str, api_key: str, *, timeout: float
+) -> dict[str, int]:
+    """Read per-alias context windows from LiteLLM's authenticated model metadata."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    url = f"{base_url.rstrip('/')}/model/info"
+    request = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read())
+    except (OSError, ValueError, urllib.error.URLError):
+        return {}
+
+    windows: dict[str, int] = {}
+    for item in payload.get("data", []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("model_name") or "").strip()
+        params = item.get("litellm_params")
+        info = item.get("model_info")
+        candidates = (
+            params.get("max_input_tokens") if isinstance(params, dict) else None,
+            info.get("max_input_tokens") if isinstance(info, dict) else None,
+        )
+        for candidate in candidates:
+            if isinstance(candidate, int) and not isinstance(candidate, bool) and candidate > 0:
+                windows[name] = candidate
+                break
+    return windows
+
+
 def detect_model(
     client: Any,
     log_fn: Any = print,
@@ -2398,6 +2437,7 @@ def probe_model_endpoint(
         "reachable": False,
         "model_found": None,
         "available_models": [],
+        "context_windows": {},
         "context_window": None,
         "server_type": None,
         "error": None,
@@ -2417,6 +2457,10 @@ def probe_model_endpoint(
         all_ids = [m.id for m in models.data]
         result["reachable"] = True
         result["available_models"] = all_ids
+        if provider in ("openai", "openai-compatible"):
+            result["context_windows"] = _probe_litellm_context_windows(
+                base_url, api_key, timeout=timeout
+            )
 
         # Determine which model to inspect for context_window
         if target_model:

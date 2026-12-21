@@ -680,6 +680,31 @@ class _MockStorage:
 
 
 class TestLoadModelRegistryWithDB:
+    def test_litellm_context_window_metadata(self) -> None:
+        payload = {
+            "data": [
+                {
+                    "model_name": "deepseek-v4.1-flash",
+                    "litellm_params": {"max_input_tokens": 1_048_576},
+                },
+                {
+                    "model_name": "qwen3.8-flash-next-macpro",
+                    "model_info": {"max_input_tokens": 262_144},
+                },
+            ]
+        }
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps(payload).encode()
+        with patch("urllib.request.urlopen", return_value=response):
+            windows = mr_module._probe_litellm_context_windows(
+                "http://litellm:4000/v1", "sk-test", timeout=5
+            )
+
+        assert windows == {
+            "deepseek-v4.1-flash": 1_048_576,
+            "qwen3.8-flash-next-macpro": 262_144,
+        }
+
     def test_wildcard_config_discovers_live_models(self) -> None:
         fake_cfg = {
             "models": {
@@ -697,6 +722,10 @@ class TestLoadModelRegistryWithDB:
         probe = {
             "reachable": True,
             "available_models": ["new-live-model", "other-live-model"],
+            "context_windows": {
+                "new-live-model": 1_048_576,
+                "other-live-model": 262_144,
+            },
             "error": None,
         }
         with (
@@ -707,6 +736,7 @@ class TestLoadModelRegistryWithDB:
 
         assert reg.list_aliases() == ["new-live-model", "other-live-model"]
         assert reg.get_config("new-live-model").model == "new-live-model"
+        assert reg.get_config("new-live-model").context_window == 1_048_576
         assert reg.get_config("other-live-model").base_url == "http://litellm:4000/v1"
         mock.assert_called_once_with(
             "openai-compatible",
