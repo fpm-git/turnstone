@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# fpm/bin/prom-query
+# Usage: prom-query '<PromQL>' [instant|range] [start_rfc3339] [end_rfc3339] [step]
+set -euo pipefail
+PROM_URL="${PROMETHEUS_URL:-http://rancher-monitoring-prometheus.cattle-monitoring-system.svc.cluster.local:9090}"
+EXPR="${1:?Usage: prom-query '<PromQL>' [instant|range] [start] [end] [step]}"
+MODE="${2:-instant}"
+
+if [[ "$MODE" == "instant" ]]; then
+  curl -fsS --max-time 20 -G "${PROM_URL}/api/v1/query" \
+    --data-urlencode "query=${EXPR}" \
+    | jq -c '{status, resultType: .data.resultType, count: (.data.result | length), result: (.data.result[:50])}'
+elif [[ "$MODE" == "range" ]]; then
+  START="${3:?range mode requires start RFC3339 or unix timestamp}"
+  END="${4:?range mode requires end RFC3339 or unix timestamp}"
+  STEP="${5:-60s}"
+  curl -fsS --max-time 25 -G "${PROM_URL}/api/v1/query_range" \
+    --data-urlencode "query=${EXPR}" \
+    --data-urlencode "start=${START}" \
+    --data-urlencode "end=${END}" \
+    --data-urlencode "step=${STEP}" \
+    | jq -c '{status, count: (.data.result | length), result: (.data.result[:25])}'
+else
+  echo "ERROR: mode must be 'instant' or 'range'" >&2
+  exit 2
+fi

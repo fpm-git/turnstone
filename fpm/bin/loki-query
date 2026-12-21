@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# fpm/bin/loki-query
+# Usage: loki-query '{clusterLoggingSource="lmg-labs01", namespace="litellm"}' [--since 1h] [--limit 50]
+set -euo pipefail
+# Public Loki route (Cloudflare-fronted prod-van3 Traefik gateway, Basic Auth).
+# logcli also reads LOKI_USERNAME / LOKI_PASSWORD from the environment.
+export LOKI_ADDR="${LOKI_ADDR:-https://loki.fpinfra.net}"
+QUERY="${1:?Usage: loki-query '{clusterLoggingSource=\"lmg-labs01\", namespace=\"litellm\"}' [--since 1h] [--limit 50]}"
+shift
+
+if [[ "$QUERY" != *'clusterLoggingSource="lmg-labs01"'* ]]; then
+  echo 'ERROR: Query must include clusterLoggingSource="lmg-labs01" (shipped namespaces: filebrowser, litellm, litellm-portal, litellm-postgres, nextcloud, nextcloud-df, nextcloud-postgres).' >&2
+  exit 2
+fi
+
+exec logcli query "$QUERY" --quiet --limit=50 --since=1h "$@"

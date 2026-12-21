@@ -1,0 +1,185 @@
+name: Floatplane Turnstone ops image
+
+# Builds ghcr.io/fpm-git/turnstone-ops: the upstream turnstone image plus the
+# Floatplane ops/observability CLIs and the prom-query / loki-query wrappers
+# (fpm/Dockerfile). Also keeps this fork's main in sync with upstream.
+#
+# Triggers:
+#   push (main, fpm/** or this file)  - rebuild only, no upstream merge
+#   schedule (daily)                  - merge upstream main into fork main, then rebuild
+#   workflow_dispatch                 - same as schedule; optional turnstone_version
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "fpm/**"
+      - ".github/workflows/fpm-turnstone-ops.yml"
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+    inputs:
+      turnstone_version:
+        description: Turnstone version without the v prefix; blank uses the version in pyproject.toml
+        required: false
+        type: string
+
+# One run at a time per event class; never cancel a build mid-push (an
+# interrupted multi-tag push can leave :latest moved and :<version> stale).
+concurrency:
+  group: fpm-turnstone-ops-${{ github.repository }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Upstream project: the ghcr image ghcr.io/turnstonelabs/turnstone:<version>.
+  UPSTREAM_REPO: turnstonelabs/turnstone
+  UPSTREAM_REF: main
+  # ghcr package built by this workflow: ghcr.io/<owner>/turnstone-ops.
+  IMAGE: ghcr.io/${{ github.repository_owner }}/turnstone-ops
+
+jobs:
+  sync-upstream:
+    name: Sync upstream
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_REF}"
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_REF}" HEAD; then
+            echo "Fork main already contains upstream/${UPSTREAM_REF}"
+            exit 0
+          fi
+          git merge --no-edit "upstream/${UPSTREAM_REF}"
+          git push origin main
+
+  build:
+    name: Build and publish
+    needs:
+      - sync-upstream
+    # Run on push/un-dispatch (sync skipped), and after a successful or
+    # skipped sync. A failed merge must not publish an image from the old tree.
+    if: always() && (needs.sync-upstream.result == 'success' || needs.sync-upstream.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout latest main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Select Turnstone version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.turnstone_version }}
+        run: |
+          if [ -n "$REQUESTED_VERSION" ]; then
+            version="${REQUESTED_VERSION#v}"
+          else
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml | head -n1)"
+          fi
+          test -n "$version"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          # The commit actually built (after a sync push it differs from github.sha).
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve upstream image digest
+        id: base
+        run: |
+          ref="ghcr.io/${UPSTREAM_REPO}:${{ steps.version.outputs.version }}"
+          digest="$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          test -n "$digest"
+          echo "ref=${ref}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.READ_WRITE_GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=${{ steps.version.outputs.version }}
+            type=raw,value=${{ steps.version.outputs.version }}-${{ steps.version.outputs.revision }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.version.outputs.revision }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: fpm/Dockerfile
+          push: true
+          platforms: linux/amd64
+          build-args: |
+            TURNSTONE_BASE=${{ steps.base.outputs.ref }}
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
+
+      - name: Smoke test amd64 image
+        run: |
+          image="${IMAGE}@${{ steps.build.outputs.digest }}"
+          docker run --rm --entrypoint /bin/sh "$image" -ec \
+            'id turnstone && for b in tini kubectl helm kustomize yq logcli promtool gh prom-query loki-query git node jq; do command -v "$b" || exit 1; done'
+          docker run --rm --entrypoint /bin/sh "$image" -ec 'test -x /usr/local/bin/entrypoint.sh'
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign and verify image
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign sign --yes "${IMAGE}@${IMAGE_DIGEST}"
+          cosign verify \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/fpm-turnstone-ops.yml@.*" \
+            "${IMAGE}@${IMAGE_DIGEST}"
+
+      - name: Write job summary
+        run: |
+          {
+            echo "### ${IMAGE}"
+            echo ""
+            echo "- Turnstone version: \`${{ steps.version.outputs.version }}\`"
+            echo "- Revision: \`${{ steps.version.outputs.revision }}\`"
+            echo "- Upstream base: \`${{ steps.base.outputs.ref }}\`"
+            echo "- Digest: \`${IMAGE}@${{ steps.build.outputs.digest }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
