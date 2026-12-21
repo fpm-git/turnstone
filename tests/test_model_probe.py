@@ -29,6 +29,8 @@ def _mock_model(
         dumped["meta"] = meta
     if kwargs.get("max_model_len") is not None:
         dumped["max_model_len"] = kwargs["max_model_len"]
+    if kwargs.get("max_input_tokens") is not None:
+        dumped["max_input_tokens"] = kwargs["max_input_tokens"]
     m.model_dump.return_value = dumped
     return m
 
@@ -210,6 +212,36 @@ class TestProbeModelEndpoint:
             "openai", "https://api.openai.com/v1", "sk-test", target_model="gpt-5.4"
         )
         assert result["context_window"] == 1050000
+
+    @patch("turnstone.core.providers.create_client")
+    def test_context_windows_from_v1_models_card(self, mock_cc: MagicMock) -> None:
+        """An inference-only LiteLLM gateway 404s /model/info; each
+        /v1/models card still carries ``max_input_tokens``, and that is the
+        per-model context window the discovery path uses."""
+        m1 = _mock_model("deepseek-v4.1-flash", max_input_tokens=1_048_576)
+        m2 = _mock_model("router", owned_by="openai")
+        mock_cc.return_value = _mock_client(m1, m2)
+
+        with patch("turnstone.core.model_registry._probe_litellm_context_windows", return_value={}):
+            result = probe_model_endpoint("openai-compatible", "http://litellm:4000/v1", "key")
+
+        assert result["context_windows"] == {"deepseek-v4.1-flash": 1_048_576}
+
+    @patch("turnstone.core.providers.create_client")
+    def test_context_windows_model_info_wins(self, mock_cc: MagicMock) -> None:
+        """The authenticated /model/info probe wins where it answers; the
+        card fills only what it did not."""
+        m1 = _mock_model("a", max_input_tokens=111)
+        m2 = _mock_model("b", max_input_tokens=222)
+        mock_cc.return_value = _mock_client(m1, m2)
+
+        with patch(
+            "turnstone.core.model_registry._probe_litellm_context_windows",
+            return_value={"a": 999},
+        ):
+            result = probe_model_endpoint("openai-compatible", "http://litellm:4000/v1", "key")
+
+        assert result["context_windows"] == {"a": 999, "b": 222}
 
 
 # ---------------------------------------------------------------------------

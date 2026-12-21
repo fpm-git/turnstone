@@ -2281,11 +2281,13 @@ def _extract_context_window(model_obj: Any, provider: str) -> int | None:
     and SGLang (``max_model_len``); OpenRouter, Together and Fireworks
     (``context_length``, OpenRouter also under ``top_provider``); Groq
     (``context_window``); Mistral (``max_context_length``); llama.cpp
-    (``meta.n_ctx_train``). Ollama, LM Studio, LiteLLM and DeepSeek put
-    nothing on the OpenAI path, and neither do the cloud-hosted paths —
-    Azure OpenAI deployments, Bedrock's and Vertex AI's OpenAI-compatible
-    endpoints, OCI Generative AI, Databricks serving — so those definitions
-    need an explicit window. Returns ``None`` when not available.
+    (``meta.n_ctx_train``); LiteLLM gateways configured with per-model
+    ``max_input_tokens`` (the model's context window). Ollama, LM Studio
+    and DeepSeek put nothing on the OpenAI path, and neither do the
+    cloud-hosted paths — Azure OpenAI deployments, Bedrock's and Vertex AI's
+    OpenAI-compatible endpoints, OCI Generative AI, Databricks serving — so
+    those definitions need an explicit window. Returns ``None`` when not
+    available.
     """
     if provider == "anthropic":
         from turnstone.core.providers._anthropic import AnthropicProvider
@@ -2296,7 +2298,13 @@ def _extract_context_window(model_obj: Any, provider: str) -> int | None:
 
         return lookup_grok_capabilities(model_obj.id).context_window
     model_data = model_obj.model_dump()
-    for key in ("max_model_len", "context_length", "context_window", "max_context_length"):
+    for key in (
+        "max_model_len",
+        "context_length",
+        "context_window",
+        "max_context_length",
+        "max_input_tokens",
+    ):
         found = _positive_int(model_data.get(key))
         if found is not None:
             return found
@@ -2461,6 +2469,15 @@ def probe_model_endpoint(
             result["context_windows"] = _probe_litellm_context_windows(
                 base_url, api_key, timeout=timeout
             )
+            # LiteLLM's authenticated /model/info is the metadata source when
+            # the endpoint answers it; an inference-only gateway 404s it, but
+            # its /v1/models cards still carry max_input_tokens per model.
+            for model_obj in models.data:
+                model_id = str(getattr(model_obj, "id", "") or "").strip()
+                if model_id and model_id not in result["context_windows"]:
+                    card_window = _extract_context_window(model_obj, "openai")
+                    if card_window is not None:
+                        result["context_windows"][model_id] = card_window
 
         # Determine which model to inspect for context_window
         if target_model:

@@ -53,6 +53,13 @@
 #
 # OpenAI-compatible gateways such as LiteLLM can instead publish their catalog.
 # Every model returned by GET /v1/models becomes an alias on registry reload.
+# Context windows come from the models' /v1/models cards (max_input_tokens)
+# when the gateway does not serve /model/info (an inference-only gateway 404s
+# it, e.g. litellm-gateway :4000); when it does, /model/info's
+# max_input_tokens wins. A model that reports neither gets the 32,768 fallback.
+# Discovered aliases have no model_definitions row; the console's
+# /v1/api/models lists them from its own registry, and the create route
+# validates against the node (so the node's registry is the authority).
 # Explicit [models.*] entries override discovered aliases with the same name.
 # [models.gateway]
 # model = "*"

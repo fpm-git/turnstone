@@ -5700,6 +5700,23 @@ class TestExtractContextWindow:
         m.model_dump.return_value = {}
         assert _extract_context_window(m, "openai") is None
 
+    def test_litellm_max_input_tokens(self) -> None:
+        """LiteLLM's /v1/models card carries ``max_input_tokens`` (and
+        ``max_output_tokens``); the input window is the context window."""
+        from turnstone.core.model_registry import _extract_context_window
+
+        m = MagicMock()
+        m.id = "deepseek-v4.1-flash"
+        m.model_dump.return_value = {
+            "id": "deepseek-v4.1-flash",
+            "max_input_tokens": 1_048_576,
+            "max_output_tokens": 1_048_576,
+        }
+        assert _extract_context_window(m, "openai") == 1_048_576
+
+        m.model_dump.return_value = {"id": "x", "max_input_tokens": True}
+        assert _extract_context_window(m, "openai") is None
+
     # Model-change detection via active probes was removed.
     # Backend health is now tracked passively (see test_healthcheck.py).
 

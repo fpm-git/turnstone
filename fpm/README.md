@@ -48,3 +48,27 @@ Build-arg defaults in `fpm/Dockerfile` are the verified 2026-12-20 releases
 Note the URL forms: `KUSTOMIZE_VERSION` carries a `v` (tag `kustomize/v5.8.3`,
 file `kustomize_v5.8.3_...`); `PROMETHEUS_VERSION` and `GH_VERSION` have NO
 leading `v` (the Dockerfile adds it for the release URL).
+
+## Fork-only changes (not upstream)
+
+Source changes in this fork (the upstream base is pulled in by the scheduled
+merge; these commits sit on top of it):
+
+- **LiteLLM model discovery** (`turnstone/core/model_registry.py`): a
+  `[models.*]` entry with `model = "*"` and `discover = true` turns every
+  model id returned by the gateway's `GET /v1/models` into an alias on each
+  registry reload (see `turnstone.example.toml`).
+  - Context windows: the per-model `max_input_tokens` from the `/v1/models`
+    cards fills any model the authenticated `/model/info` probe did not
+    cover. An inference-only LiteLLM gateway (like `litellm-gateway:4000`)
+    404s `/model/info`; its cards still carry `max_input_tokens`, so the
+    windows are right without reaching the management API
+    (`litellm-backend:4001`, intentionally blocked).
+  - The console's `GET /v1/api/models` (DB `model_definitions` rows) also
+    lists the aliases in the console's own registry, so a discovery-only
+    deployment (no DB model rows) still offers its models to the UI and the
+    smoke test; DB rows come first, duplicates skipped.
+- Tests: `tests/test_model_registry.py` (`test_wildcard_config_discovers_live_models`,
+  `test_litellm_context_window_metadata`, `test_litellm_max_input_tokens`),
+  `tests/test_model_probe.py` (`test_context_windows_*`),
+  `tests/test_console_available_models.py` (`test_empty_db_still_advertises_registry_aliases`).

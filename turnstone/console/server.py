@@ -1664,6 +1664,27 @@ async def list_available_models(request: Request) -> JSONResponse:
     # Only expose alias/model/provider — rows also contain api_key, base_url, etc.
     models = [{"alias": r["alias"], "model": r["model"], "provider": r["provider"]} for r in rows]
 
+    # Aliases the console's own registry loaded from config.toml — including
+    # ``discover = true`` entries that mirror a live LiteLLM catalog — have no
+    # model_definitions row, so the DB list above is empty on a discovery-only
+    # cluster even though every node serves them. Offer them too (the create
+    # route validates against the node's registry, not this list), after the
+    # DB rows, skipping aliases the DB already advertises.
+    coord_registry = getattr(request.app.state, "coord_registry", None)
+    list_aliases = getattr(coord_registry, "list_aliases", None)
+    get_config = getattr(coord_registry, "get_config", None)
+    if callable(list_aliases) and callable(get_config):
+        listed = {m["alias"] for m in models}
+        for alias in list_aliases():
+            if alias in listed:
+                continue
+            try:
+                cfg = get_config(alias)
+            except Exception:
+                continue
+            models.append({"alias": cfg.alias, "model": cfg.model, "provider": cfg.provider})
+            listed.add(alias)
+
     # Include effective defaults for clients (web UI, channel gateway). The
     # default, channel and coordinator aliases are reported as configured even
     # when no enabled row matches: a create that relies on one fails with

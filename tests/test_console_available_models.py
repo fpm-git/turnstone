@@ -351,3 +351,54 @@ def test_models_payload_strips_secret_fields(storage: SQLiteBackend) -> None:
     assert entry["alias"] == "primary"
     assert entry["model"] == "model-x"
     assert entry["provider"] == "openai-compatible"
+
+
+# ---------------------------------------------------------------------------
+# Registry-sourced aliases (config.toml / LiteLLM discovery) not stored in DB
+# ---------------------------------------------------------------------------
+
+
+def _registry_with(*aliases: str) -> ModelRegistry:
+    from turnstone.core.model_registry import ModelConfig
+
+    models = {
+        alias: ModelConfig(
+            alias=alias,
+            base_url="http://litellm-gateway.litellm.svc.cluster.local:4000/v1",
+            api_key="sk-test",
+            model=alias,
+            provider="openai-compatible",
+            source="config",
+        )
+        for alias in aliases
+    }
+    return ModelRegistry(models=models, default=aliases[0] if aliases else "")
+
+
+def test_empty_db_still_advertises_registry_aliases(storage: SQLiteBackend) -> None:
+    """A cluster whose models come only from config.toml discovery (no
+    ``model_definitions`` rows) must still offer them for workstream
+    creation: the node loads them, and the console's coordinator registry
+    holds the same set."""
+    client = _make_client(storage)
+    client.app.state.coord_registry = _registry_with("deepseek-v4.1-flash", "router")
+    body = _get_models(client)
+    assert body["models"] == [
+        {
+            "alias": "deepseek-v4.1-flash",
+            "model": "deepseek-v4.1-flash",
+            "provider": "openai-compatible",
+        },
+        {"alias": "router", "model": "router", "provider": "openai-compatible"},
+    ]
+
+
+def test_registry_aliases_merge_without_duplicating_db_rows(storage: SQLiteBackend) -> None:
+    _seed_model(storage, definition_id="m1", alias="primary", model="db-model-x")
+    client = _make_client(storage)
+    client.app.state.coord_registry = _registry_with("primary", "deepseek-v4.1-flash")
+    body = _get_models(client)
+    assert [(m["alias"], m["model"]) for m in body["models"]] == [
+        ("primary", "db-model-x"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+    ]
