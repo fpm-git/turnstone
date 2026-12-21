@@ -34,8 +34,9 @@ daily schedule and `workflow_dispatch` (merge upstream `main`, then rebuild;
    `ghcr.io/turnstonelabs/turnstone:<version>` digest and builds `fpm/Dockerfile`
    on top of it (`linux/amd64`, the only upstream platform).
 3. Smoke-tests the image (`turnstone` user, all CLIs, entrypoint) and pushes to
-   `ghcr.io/fpm-git/turnstone-ops` (GHCR login uses the `READ_WRITE_GITHUB_TOKEN`
-   repository secret; the sync job pushes `main` with the workflow `GITHUB_TOKEN`).
+   `ghcr.io/fpm-git/turnstone-ops` (GHCR login uses the built-in `GITHUB_TOKEN`
+   with job-level `packages: write`, same as the openbao fork; the sync job
+   pushes `main` with the same token).
 4. Signs the digest with keyless Cosign and verifies it.
 
 Build-arg defaults in `fpm/Dockerfile` are the verified 2026-12-20 releases
