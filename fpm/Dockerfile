@@ -1,13 +1,14 @@
 # fpm/Dockerfile - Floatplane "turnstone-ops" image (fork fpm-git/turnstone).
-# Extends the fork-built Turnstone image with static ops/observability CLIs and the
-# prom-query / loki-query wrappers. Built and pushed by
+# Extends the pinned upstream Turnstone image with this fork's Python source,
+# static ops/observability CLIs, and the prom-query / loki-query wrappers.
+# Built and pushed by
 # .github/workflows/fpm-turnstone-ops.yml to ghcr.io/fpm-git/turnstone-ops.
 # Local build (context = repo root, so the file lives at fpm/Dockerfile):
 #   docker buildx build --platform linux/amd64 -f fpm/Dockerfile \
-#     --build-arg TURNSTONE_BASE=turnstone-fork:source \
+#     --build-arg TURNSTONE_BASE=ghcr.io/turnstonelabs/turnstone:1.9.5@sha256:<UPSTREAM_DIGEST> \
 #     -t ghcr.io/fpm-git/turnstone-ops:1.9.5 --push .
 
-ARG TURNSTONE_BASE=turnstone-fork:source
+ARG TURNSTONE_BASE=ghcr.io/turnstonelabs/turnstone:1.9.5
 
 # ---------------------------------------------------------------------------
 # Stage 1: Fetch static ops, observability, and Git CLI binaries
@@ -68,11 +69,14 @@ RUN curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_$
       mv "/tmp/gh_${GH_VERSION}_linux_${TARGETARCH}/bin/gh" /out/bin/gh && chmod 0755 /out/bin/gh
 
 # ---------------------------------------------------------------------------
-# Stage 2: Final hardened non-root runtime extending fork-built Turnstone image
+# Stage 2: Final hardened non-root runtime extending pinned Turnstone image
 # ---------------------------------------------------------------------------
 FROM ${TURNSTONE_BASE}
 
 USER root
+
+# Overlay source changes from this fork onto the matching upstream release.
+COPY turnstone/ /app/turnstone/
 
 # Core dev, search, build, and Python/Node tooling.
 # Go and Rust are omitted from the base image to avoid 10+ GiB pull bloat across 3 workers;
