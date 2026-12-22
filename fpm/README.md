@@ -87,3 +87,13 @@ merge; these commits sit on top of it):
   `tests/test_tools_schema.py::test_auto_approve_sets_match` updated for the
   fork-only set. Found by the 2026-12-21 approval design audit of the
   lmg-labs01 deployment (`ghcr.io/fpm-git/turnstone-ops` runs it).
+- **`loki-query` reads Basic Auth from files when the env is scrubbed**
+  (`fpm/bin/loki-query`). Turnstone's bash tool runs commands with
+  `core/env.py scrubbed_env()`, which drops any name ending `_PASSWORD`,
+  `_SECRET` or `_TOKEN` - so `LOKI_PASSWORD` never reaches `logcli` from a tool
+  call and `loki-query` got `401 Unauthorized` (2026-12-21 session;
+  `LOKI_USERNAME` survived, the password did not). The wrapper now passes
+  `--username` / `--password` from `/run/turnstone-loki-auth/{username,password}`
+  (Secret `turnstone-loki-auth` mounted 0444 by the lmg-labs01 workload) when
+  the env pair is absent; an interactive shell with the env pair set behaves
+  as before. The credential never enters the bash child env.

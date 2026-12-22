@@ -3,8 +3,18 @@
 # Usage: loki-query '{clusterLoggingSource="lmg-labs01", namespace="litellm"}' [--since 1h] [--limit 50]
 set -euo pipefail
 # Public Loki route (Cloudflare-fronted prod-van3 Traefik gateway, Basic Auth).
-# logcli also reads LOKI_USERNAME / LOKI_PASSWORD from the environment.
+# logcli reads LOKI_USERNAME / LOKI_PASSWORD from the environment, but
+# Turnstone's bash tool runs commands with a scrubbed env (core/env.py drops
+# *_PASSWORD/*_SECRET/*_TOKEN), so LOKI_PASSWORD never reaches this script
+# from a tool call -> logcli sends only the username and gets 401.
+# Fallback: the Secret turnstone-loki-auth is mounted at
+# /run/turnstone-loki-auth (username, password files) in turnstone-server;
+# pass them as flags when the env var is absent.
 export LOKI_ADDR="${LOKI_ADDR:-https://loki.fpinfra.net}"
+AUTH_ARGS=()
+if [[ ( -z "${LOKI_USERNAME:-}" || -z "${LOKI_PASSWORD:-}" ) && -r /run/turnstone-loki-auth/password ]]; then
+  AUTH_ARGS=(--username "$(cat /run/turnstone-loki-auth/username)" --password "$(cat /run/turnstone-loki-auth/password)")
+fi
 QUERY="${1:?Usage: loki-query '{clusterLoggingSource=\"lmg-labs01\", namespace=\"litellm\"}' [--since 1h] [--limit 50]}"
 shift
 
@@ -13,4 +23,4 @@ if [[ "$QUERY" != *'clusterLoggingSource="lmg-labs01"'* ]]; then
   exit 2
 fi
 
-exec logcli query "$QUERY" --quiet --limit=50 --since=1h "$@"
+exec logcli query "$QUERY" --quiet --limit=50 --since=1h "${AUTH_ARGS[@]}" "$@"
