@@ -2337,7 +2337,7 @@ def _probe_litellm_context_windows(
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read())
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, RecursionError, urllib.error.URLError):
         return {}
 
     windows: dict[str, int] = {}

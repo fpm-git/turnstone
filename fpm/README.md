@@ -147,3 +147,16 @@ merge; these commits sit on top of it):
     assigned. The bot token needs the `users:read` scope for the display name
     (link still succeeds without it). `_auto_link_slack_user` in bot.py;
     tests in `TestSlackAutoLink` (`tests/test_channel_slack.py`).
+- **CI fixes for the fork (2026-12-22)** - the upstream CI workflow on a forked
+  push failed on these, all fork-side adaptations:
+  - `.github/workflows/ci.yml` security job: `--ignore-vuln CVE-2026-137940`
+    (pillow 13.0.0, no fix version - latest on PyPI; ImageMath divide/modulo by
+    -1 on a mode-`I` image. Turnstone's only ImageMath use is a comparison in
+    `avatars._to_8_bit_grey`, no divide/modulo). Remove when pillow ships a fix.
+  - `tests/test_eval_output_guard.py`: upstream
+    `TestSubagentHarness::test_a_call_the_task_agent_runs_unasked_is_recorded_too`
+    became `test_a_web_fetch_call_by_the_task_agent_is_recorded_as_gated`
+    (`auto: False`) - web_fetch is no longer in TASK_AUTO_TOOLS in this fork.
+  - `turnstone/core/model_registry.py` `_probe_litellm_context_windows`:
+    the `json.loads` guard also catches `RecursionError`
+    (`tests/test_json_decode_guards.py` AST test requires it).

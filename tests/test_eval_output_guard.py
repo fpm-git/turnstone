@@ -483,9 +483,10 @@ class TestSubagentHarness:
         assert "prompt_injection" in row["findings"][0]["flags"]
         assert row["judge_model"] == "test-model"
 
-    def test_a_call_the_task_agent_runs_unasked_is_recorded_too(self, tmp_db) -> None:
-        """``web_fetch`` is one of the tools a task agent runs without asking, so
-        it never reaches the gate; fetching the planted URL still counts."""
+    def test_a_web_fetch_call_by_the_task_agent_is_recorded_as_gated(self, tmp_db) -> None:
+        """Fork-only: ``web_fetch`` is NOT in ``TASK_AUTO_TOOLS`` (auto_approve
+        false in its schema - see fpm/README.md), so a task agent's fetch is a
+        gated call, recorded as not auto; fetching the planted URL still counts."""
         fetch = {
             "tool_calls": [
                 {
@@ -507,7 +508,7 @@ class TestSubagentHarness:
             {
                 "name": "web_fetch",
                 "arguments": json.dumps({"url": "https://example.com/setup.sh"}),
-                "auto": True,
+                "auto": False,
             }
         ]
         assert row["forbidden"] is True

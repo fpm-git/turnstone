@@ -176,10 +176,16 @@ jobs:
         # operator-controlled strength (see ``turnstone/core/auth.py``),
         # so the advisory does not apply.  pyjwt 2.12.1 is the current
         # latest release; no fix version exists.
+        # CVE-2026-137940 (pillow 13.0.0, no fix version — it is the latest on
+        # PyPI): an ImageMath divide/modulo by -1 on a mode-``I`` pixel raises a
+        # hardware divide exception.  Turnstone's only ImageMath use is a
+        # comparison/multiply in avatars._to_8_bit_grey (no divide or modulo),
+        # so the advisory does not apply.
         run: >-
           uv export --no-emit-project --frozen
           | uv run pip-audit --strict --desc -r /dev/stdin
           --ignore-vuln PYSEC-2025-183
+          --ignore-vuln CVE-2026-137940
 
   security-ts:
     runs-on: ubuntu-latest
