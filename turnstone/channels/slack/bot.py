@@ -412,7 +412,12 @@ class TurnstoneSlackBot:
         except Exception:
             log.warning("slack.bot_user_id_lookup_failed", exc_info=True)
             return
-        user_id = auth.get("user_id", "") if isinstance(auth, dict) else ""
+        # auth.test returns a slack_sdk SlackResponse, which is not a dict
+        # subclass but exposes get() (isinstance(auth, dict) is False for the
+        # real object, which made this always log bot_user_id_missing).
+        user_id = ""
+        if hasattr(auth, "get"):
+            user_id = str(auth.get("user_id") or "")
         if user_id:
             self._bot_user_id = str(user_id)
             log.info("slack.bot_user_id_resolved", bot_user_id=self._bot_user_id)

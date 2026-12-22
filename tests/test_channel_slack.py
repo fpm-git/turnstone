@@ -299,6 +299,23 @@ class TestResolveBotUserId:
 
         assert bot._bot_user_id == ""  # type: ignore[attr-defined]
 
+    def test_resolves_bot_user_id_from_slack_response_object(self) -> None:
+        """auth.test returns a SlackResponse, not a dict (it only has .get)."""
+        bot, _router, client = _make_bot()
+
+        class _Response:
+            def __init__(self, data: dict) -> None:
+                self.data = data
+
+            def get(self, key: str, default: object = None) -> object:
+                return self.data.get(key, default)
+
+        client.auth_test = AsyncMock(return_value=_Response({"ok": True, "user_id": "UBOT"}))
+
+        _run(bot._resolve_bot_user_id())  # type: ignore[attr-defined]
+
+        assert bot._bot_user_id == "UBOT"  # type: ignore[attr-defined]
+
 
 class TestArchiveSession:
     """Tests for TurnstoneSlackBot._archive_session cleanup."""
