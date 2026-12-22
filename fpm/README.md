@@ -101,3 +101,6 @@ merge; these commits sit on top of it):
   does not pass them - logcli's kingpin refuses a repeated flag ("flag cannot
   be repeated"), so `loki-query '<q>' --since 1h --limit 50` used to error
   (found in the 2026-12-21 capability-probe session).
+- **Unicode lookalike test data** (`turnstone/core/fence.py`): `_LOOKALIKE_RANGES`
+  includes `U+A7F1` (`0xA7F1..0xA7F4`, was `0xA7F2..0xA7F4`), so the upstream
+  fence test passes. One-line change, no behaviour change beyond the range.
