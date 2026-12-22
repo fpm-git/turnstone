@@ -21,6 +21,6 @@
     "required": ["query"]
   },
   "task_agent": true,
-  "auto_approve": true,
+  "auto_approve": false,
   "primary_key": "query"
 }

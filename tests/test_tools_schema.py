@@ -122,8 +122,10 @@ class TestToolsMetadata:
             "read_file",
             "search",
             "diff_file",
-            "web_fetch",
-            "web_search",
+            # Fork-only: web_fetch and web_search are NOT in TASK_AUTO_TOOLS
+            # (auto_approve:false in their schema files).  The task-agent loop
+            # executes auto_tools without the approval gate, so no tool policy
+            # (e.g. a deny-web-fetch) could stop a sub-agent's public fetch.
             "notify",
             # Background-shell follow-ups: ``bash_output`` is read-only;
             # ``kill_shell`` only signals process groups the session itself

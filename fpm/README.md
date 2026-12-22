@@ -72,3 +72,18 @@ merge; these commits sit on top of it):
   `test_litellm_context_window_metadata`, `test_litellm_max_input_tokens`),
   `tests/test_model_probe.py` (`test_context_windows_*`),
   `tests/test_console_available_models.py` (`test_empty_db_still_advertises_registry_aliases`).
+- **`web_fetch` / `web_search` are not in `TASK_AUTO_TOOLS`**
+  (`turnstone/tools/web_fetch.json`, `turnstone/tools/web_search.json`:
+  `"auto_approve": false`, was `true`). Those two names were the only
+  network tools in `TASK_AUTO_TOOLS`, and `ChatSession._run_agent_loop`
+  executes an `auto_tools` call without going through `approve_tools()` or the
+  tool policies - so a task_agent sub-agent could fetch any public URL (or
+  search) with no judge and no policy match, which also made a
+  `deny-web-fetch` tool policy unreachable for sub-agents. With
+  `auto_approve: false` the sub-agent's call takes the normal gate
+  (`_evaluate_intent` + `approve_tools`, `agent_gate=True`), where the
+  operator's tool policies and the Intent Judge apply. The main gate is
+  unchanged (`_prepare_web_fetch` always sets `needs_approval: True`).
+  `tests/test_tools_schema.py::test_auto_approve_sets_match` updated for the
+  fork-only set. Found by the 2026-12-21 approval design audit of the
+  lmg-labs01 deployment (`ghcr.io/fpm-git/turnstone-ops` runs it).

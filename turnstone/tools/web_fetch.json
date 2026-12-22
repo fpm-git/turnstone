@@ -16,6 +16,6 @@
     "required": ["url", "question"]
   },
   "task_agent": true,
-  "auto_approve": true,
+  "auto_approve": false,
   "primary_key": "url"
 }
