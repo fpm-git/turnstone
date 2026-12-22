@@ -97,3 +97,7 @@ merge; these commits sit on top of it):
   (Secret `turnstone-loki-auth` mounted 0444 by the lmg-labs01 workload) when
   the env pair is absent; an interactive shell with the env pair set behaves
   as before. The credential never enters the bash child env.
+  Also: `--since` / `--limit` are now DEFAULTS (1h / 50) only when the caller
+  does not pass them - logcli's kingpin refuses a repeated flag ("flag cannot
+  be repeated"), so `loki-query '<q>' --since 1h --limit 50` used to error
+  (found in the 2026-12-21 capability-probe session).

@@ -23,4 +23,10 @@ if [[ "$QUERY" != *'clusterLoggingSource="lmg-labs01"'* ]]; then
   exit 2
 fi
 
-exec logcli query "$QUERY" --quiet --limit=50 --since=1h "${AUTH_ARGS[@]}" "$@"
+# Defaults only: logcli (kingpin) refuses a flag given twice ("flag cannot be
+# repeated"), so pass --since/--limit through when the caller supplies them.
+DEFAULT_ARGS=()
+case " $* " in *" --since"*|*" --since="*) ;; *) DEFAULT_ARGS+=(--since=1h) ;; esac
+case " $* " in *" --limit"*|*" --limit="*) ;; *) DEFAULT_ARGS+=(--limit=50) ;; esac
+
+exec logcli query "$QUERY" --quiet "${DEFAULT_ARGS[@]}" "${AUTH_ARGS[@]}" "$@"
