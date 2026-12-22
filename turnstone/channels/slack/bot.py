@@ -665,11 +665,15 @@ class TurnstoneSlackBot:
     async def _require_linked(self, slack_channel: str, slack_user_id: str) -> bool:
         """Return True if *slack_user_id* is mapped to a Turnstone account.
 
+        With ``auto_link`` on, an unlinked Slack user gets a Turnstone user
+        created and linked on first contact instead of the ephemeral prompt.
         Posts an ephemeral "please /link first" message on False so the
         caller can early-return.
         """
         mapped = await self.router.resolve_user("slack", slack_user_id)
         if mapped:
+            return True
+        if self.config.auto_link and await self._auto_link_slack_user(slack_user_id):
             return True
         await self._client.chat_postEphemeral(
             channel=slack_channel,
@@ -681,6 +685,71 @@ class TurnstoneSlackBot:
             ),
         )
         return False
+
+    async def _auto_link_slack_user(self, slack_user_id: str) -> str | None:
+        """Create and link a Turnstone user for an unlinked Slack user.
+
+        Used when ``auto_link`` is on, so people can use the bot without
+        creating an API token: a user row is created with a Slack-derived
+        username (``slack-<slack user id>``, a numeric suffix on collision) and
+        display name (Slack ``users.info`` real_name when available), password
+        login disabled via the non-bcrypt ``!slack`` sentinel, then a
+        ``channel_users`` mapping (slack, slack_user_id) -> user_id.
+
+        Returns the new turnstone user_id, or None on failure (the caller then
+        falls back to the link prompt).
+        """
+        import uuid
+
+        from turnstone.core.avatars import assign_avatar_color
+
+        display_name = slack_user_id
+        with contextlib.suppress(Exception):
+            info = await self._client.users_info(user=slack_user_id)
+            slack_user = info.get("user") if hasattr(info, "get") else None
+            if isinstance(slack_user, dict):
+                profile = slack_user.get("profile")
+                display_name = (
+                    slack_user.get("real_name")
+                    or (profile.get("display_name") if isinstance(profile, dict) else "")
+                    or (profile.get("real_name") if isinstance(profile, dict) else "")
+                    or display_name
+                )
+
+        base = re.sub(r"[^A-Za-z0-9._-]", "", f"slack-{slack_user_id.lower()}")[:56]
+        base = base or "slack-user"
+        username = base
+        suffix = 1
+        while await asyncio.to_thread(self.storage.get_user_by_username, username):
+            suffix += 1
+            username = f"{base}-{suffix}"
+        user_id = uuid.uuid4().hex
+        try:
+            await asyncio.to_thread(
+                self.storage.create_user, user_id, username, display_name, "!slack"
+            )
+        except Exception:
+            # A concurrent first message may have created it; re-check the mapping.
+            log.warning("slack.auto_link_create_user_failed", exc_info=True)
+            return await self.router.resolve_user("slack", slack_user_id)
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(
+                assign_avatar_color, self.storage, user_id, display_name, username
+            )
+        try:
+            await asyncio.to_thread(
+                self.storage.create_channel_user, "slack", slack_user_id, user_id
+            )
+        except Exception:
+            log.warning("slack.auto_link_create_mapping_failed", exc_info=True)
+            return None
+        log.info(
+            "slack.user_auto_linked",
+            slack_user_id=slack_user_id,
+            user_id=user_id,
+            username=username,
+        )
+        return user_id
 
     def _allow_link_attempt(self, slack_user_id: str) -> bool:
         """Return True when *slack_user_id* is under the /link rate limit.

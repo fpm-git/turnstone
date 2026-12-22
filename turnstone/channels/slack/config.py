@@ -39,3 +39,8 @@ class SlackConfig(ChannelConfig):
     max_message_length: int = 3000
     streaming_edit_interval: float = 1.5  # seconds between message edits
     slash_command: str = "/turnstone"
+    # Auto-link: on first contact from an unlinked Slack user, create a
+    # Turnstone user for them (Slack-derived username and display name,
+    # password login disabled) and link it, instead of asking them to run
+    # `/turnstone link <api_token>`. False = require the explicit link.
+    auto_link: bool = False

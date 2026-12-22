@@ -101,6 +101,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Comma-separated Slack channel IDs where every new message (an alert) "
         "starts an investigation workstream (default: none)",
     )
+    parser.add_argument(
+        "--slack-auto-link",
+        action="store_true",
+        default=os.environ.get("TURNSTONE_SLACK_AUTO_LINK", "").lower() in ("1", "true", "yes"),
+        help="Auto-create a Turnstone user for an unlinked Slack user on first contact "
+        "instead of requiring `/turnstone link <api_token>` "
+        "(env TURNSTONE_SLACK_AUTO_LINK=1)",
+    )
 
     # -- HTTP server ---------------------------------------------------------
     parser.add_argument(
@@ -291,6 +299,7 @@ def _build_adapters(
             allowed_channels=[c.strip() for c in args.slack_channels.split(",") if c.strip()],
             alert_channels=[c.strip() for c in args.slack_alert_channels.split(",") if c.strip()],
             slash_command=args.slack_slash_command,
+            auto_link=args.slack_auto_link,
         )
         slack_bot = TurnstoneSlackBot(
             slack_config,

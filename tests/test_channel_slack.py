@@ -85,6 +85,7 @@ def _make_bot() -> tuple[object, MagicMock, MagicMock]:
     client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
     client.conversations_history = AsyncMock(return_value={"ok": True, "messages": []})
     client.views_open = AsyncMock(return_value={"ok": True})
+    client.users_info = AsyncMock(return_value={"ok": True, "user": {}})
 
     # Patch httpx2.AsyncClient so each test doesn't open a real client that leaks an
     # unclosed-warning at GC time.  The bot's _http_client is only used by the SSE listener (which
@@ -988,6 +989,106 @@ class TestSlackMentions:
         _run(bot._on_message(self._mention_event(channel="C_NOT_ALLOWED"), say))  # type: ignore[attr-defined]
 
         router.get_or_create_workstream.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Auto-link (no API token needed)
+# ---------------------------------------------------------------------------
+
+
+class TestSlackAutoLink:
+    """`auto_link` creates a Turnstone user on first contact instead of
+    making the person run `/turnstone link <api_token>`."""
+
+    def test_unlinked_user_is_auto_linked_when_enabled(self) -> None:
+        bot, router, client = _make_bot()
+        bot.config.auto_link = True  # type: ignore[attr-defined]
+        router.resolve_user = AsyncMock(return_value=None)
+        bot.storage.create_user = MagicMock()  # type: ignore[attr-defined]
+        bot.storage.create_channel_user = MagicMock()  # type: ignore[attr-defined]
+        bot.storage.get_user_by_username = MagicMock(return_value=None)  # type: ignore[attr-defined]
+
+        linked = _run(bot._require_linked("C01SAPU5414", "UNEW"))  # type: ignore[attr-defined]
+
+        assert linked is True
+        bot.storage.create_user.assert_called_once()  # type: ignore[attr-defined]
+        args = bot.storage.create_user.call_args[0]  # type: ignore[attr-defined]
+        assert args[1].startswith("slack-")
+        assert args[3] == "!slack"  # password login disabled (non-bcrypt sentinel)
+        bot.storage.create_channel_user.assert_called_once_with(  # type: ignore[attr-defined]
+            "slack", "UNEW", args[0]
+        )
+        client.chat_postEphemeral.assert_not_awaited()
+
+    def test_auto_link_disabled_prompts_for_token(self) -> None:
+        bot, router, client = _make_bot()
+        router.resolve_user = AsyncMock(return_value=None)
+        bot.storage.create_user = MagicMock()  # type: ignore[attr-defined]
+
+        linked = _run(bot._require_linked("C01SAPU5414", "UNEW"))  # type: ignore[attr-defined]
+
+        assert linked is False
+        bot.storage.create_user.assert_not_called()  # type: ignore[attr-defined]
+        client.chat_postEphemeral.assert_awaited_once()
+
+    def test_auto_link_already_linked_does_not_create_user(self) -> None:
+        bot, router, _client = _make_bot()
+        bot.config.auto_link = True  # type: ignore[attr-defined]
+        bot.storage.create_user = MagicMock()  # type: ignore[attr-defined]
+
+        linked = _run(bot._require_linked("C01SAPU5414", "U12345"))  # type: ignore[attr-defined]
+
+        assert linked is True
+        bot.storage.create_user.assert_not_called()  # type: ignore[attr-defined]
+
+    def test_auto_link_uses_slack_display_name(self) -> None:
+        bot, router, client = _make_bot()
+        bot.config.auto_link = True  # type: ignore[attr-defined]
+        router.resolve_user = AsyncMock(return_value=None)
+        bot.storage.create_user = MagicMock()  # type: ignore[attr-defined]
+        bot.storage.create_channel_user = MagicMock()  # type: ignore[attr-defined]
+        bot.storage.get_user_by_username = MagicMock(return_value=None)  # type: ignore[attr-defined]
+        client.users_info = AsyncMock(
+            return_value={"ok": True, "user": {"id": "UNEW", "real_name": "Jane Doe"}}
+        )
+
+        linked = _run(bot._require_linked("C01SAPU5414", "UNEW"))  # type: ignore[attr-defined]
+
+        assert linked is True
+        args = bot.storage.create_user.call_args[0]  # type: ignore[attr-defined]
+        assert args[2] == "Jane Doe"
+
+    def test_auto_link_without_slack_users_info_still_links(self) -> None:
+        bot, router, client = _make_bot()
+        bot.config.auto_link = True  # type: ignore[attr-defined]
+        router.resolve_user = AsyncMock(return_value=None)
+        bot.storage.create_user = MagicMock()  # type: ignore[attr-defined]
+        bot.storage.create_channel_user = MagicMock()  # type: ignore[attr-defined]
+        bot.storage.get_user_by_username = MagicMock(return_value=None)  # type: ignore[attr-defined]
+        client.users_info = AsyncMock(side_effect=RuntimeError("missing_scope"))
+
+        linked = _run(bot._require_linked("C01SAPU5414", "UNEW"))  # type: ignore[attr-defined]
+
+        assert linked is True
+        args = bot.storage.create_user.call_args[0]  # type: ignore[attr-defined]
+        assert args[2] == "UNEW"
+
+    def test_auto_link_username_collision_gets_suffix(self) -> None:
+        bot, router, _client = _make_bot()
+        bot.config.auto_link = True  # type: ignore[attr-defined]
+        router.resolve_user = AsyncMock(return_value=None)
+        bot.storage.create_user = MagicMock()  # type: ignore[attr-defined]
+        bot.storage.create_channel_user = MagicMock()  # type: ignore[attr-defined]
+        bot.storage.get_user_by_username = MagicMock(  # type: ignore[attr-defined]
+            side_effect=lambda name: {"username": name} if name == "slack-unew" else None
+        )
+
+        linked = _run(bot._require_linked("C01SAPU5414", "UNEW"))  # type: ignore[attr-defined]
+
+        assert linked is True
+        args = bot.storage.create_user.call_args[0]  # type: ignore[attr-defined]
+        assert args[1] != "slack-unew"
+        assert args[1].startswith("slack-unew")
 
 
 # ---------------------------------------------------------------------------
@@ -1895,6 +1996,70 @@ class TestChannelCLI:
 
         config = captured["config"]
         assert config.alert_channels == ["CALERT1", "CALERT2"]  # type: ignore[attr-defined]
+
+    def test_slack_auto_link_flag_builds_config(self) -> None:
+        import sys
+
+        from turnstone.channels.cli import main
+
+        captured: dict[str, object] = {}
+
+        class FakeSlackBot:
+            channel_type = "slack"
+
+            def __init__(self, config, *args, **kwargs) -> None:
+                captured["config"] = config
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        class FakeServer:
+            def __init__(self, _config) -> None:
+                pass
+
+            async def serve(self) -> None:
+                return None
+
+        async def _fake_gather(*aws, return_exceptions=False):  # type: ignore[no-untyped-def]
+            for aw in aws:
+                await aw
+            return []
+
+        storage = MagicMock()
+        storage.register_service = MagicMock()
+        storage.deregister_service = MagicMock()
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "turnstone-channel",
+                    "--slack-token",
+                    "xoxb-test",
+                    "--slack-app-token",
+                    "xapp-test",
+                    "--slack-auto-link",
+                    "--server-url",
+                    "http://localhost:8080",
+                ],
+            ),
+            patch("turnstone.core.storage._registry.init_storage"),
+            patch("turnstone.core.storage._registry.get_storage", return_value=storage),
+            patch("turnstone.channels._http.create_channel_app", return_value=MagicMock()),
+            patch("turnstone.channels._http._get_service_id", return_value="channel-test"),
+            patch("asyncio.gather", side_effect=_fake_gather),
+            patch("uvicorn.Config", return_value=MagicMock()),
+            patch("uvicorn.Server", FakeServer),
+            patch("turnstone.channels.slack.bot.TurnstoneSlackBot", FakeSlackBot),
+        ):
+            main()
+
+        config = captured["config"]
+        assert config.auto_link is True  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------

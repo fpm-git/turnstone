@@ -138,3 +138,12 @@ merge; these commits sit on top of it):
     how to fix it; the answer streams into the alert message's thread. These
     workstreams have no human owner, so any *linked* Turnstone user may
     approve their tool calls (`_resolve_approval`).
+  - `--slack-auto-link` / `TURNSTONE_SLACK_AUTO_LINK` (`SlackConfig.auto_link`,
+    default off): an unlinked Slack user's first message creates a Turnstone
+    user and links it (`channel_users`) instead of asking for `/turnstone link
+    <api_token>` - username `slack-<slack user id>` (suffix on collision),
+    display name from Slack `users.info` (`users:read`; falls back to the
+    Slack user id), password login disabled (`!slack` sentinel), avatar colour
+    assigned. The bot token needs the `users:read` scope for the display name
+    (link still succeeds without it). `_auto_link_slack_user` in bot.py;
+    tests in `TestSlackAutoLink` (`tests/test_channel_slack.py`).

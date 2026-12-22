@@ -200,6 +200,13 @@ both and the gateway hosts both adapters in one process.
 - Notifications and reply routing work identically to Discord.
 - Session recovery: persisted channel routes are re-subscribed when the
   bot restarts, so existing Slack conversations keep flowing.
+- **Linking**: an unlinked Slack user is asked to run `/turnstone link
+  <api_token>` (a personal Turnstone API token). With `--slack-auto-link` /
+  `TURNSTONE_SLACK_AUTO_LINK=1` that step is skipped: the first message from
+  an unlinked Slack user creates a Turnstone user (username `slack-<slack
+  user id>`, display name from Slack `users.info` when available, password
+  login disabled) and links it automatically — no API token needed. The
+  mapping can be removed later with `/turnstone unlink`.
 
 ---
 
@@ -299,6 +306,7 @@ still requiring manual approval for others).
 | `--slack-channels` | `TURNSTONE_SLACK_CHANNELS` | empty (all) | Comma-separated Slack channel IDs to allow |
 | `--slack-alert-channels` | `TURNSTONE_SLACK_ALERT_CHANNELS` | empty (off) | Comma-separated Slack channel IDs where every new top-level message (a human post or a bot post such as Alertmanager's) starts an investigation workstream answered in the message's thread |
 | `--slack-slash-command` | `TURNSTONE_SLACK_SLASH_COMMAND` | `/turnstone` | Slash command name registered in the Slack app |
+| `--slack-auto-link` | `TURNSTONE_SLACK_AUTO_LINK` | `false` | Auto-create a Turnstone user for an unlinked Slack user on first contact (no `/turnstone link <api_token>` step); env accepts `1`/`true`/`yes` |
 | `--server-url` | `TURNSTONE_SERVER_URL` | `http://localhost:8080` | Server URL (single-node) |
 | `--console-url` | `TURNSTONE_CONSOLE_URL` | — | Console URL (multi-node routing proxy) |
 | `--model` | — | server default | Discord's model for new workstreams when the `channels.default_model_alias` setting is empty (Slack uses only the setting). A model that isn't loaded, or a setting the bot can't fetch, fails the conversation instead of using another |
