@@ -123,6 +123,7 @@ class TestSlackConfig:
         assert cfg.bot_token == ""
         assert cfg.app_token == ""
         assert cfg.allowed_channels == []
+        assert cfg.alert_channels == []
         assert cfg.max_message_length == 3000
         assert cfg.streaming_edit_interval == 1.5
         assert cfg.slash_command == "/turnstone"
@@ -267,6 +268,36 @@ class TestRecoverRoutes:
 
         assert bot._channel_sessions == {}  # type: ignore[attr-defined]
         bot.subscribe_ws.assert_awaited_once_with("ws-dm", "D1:U9")  # type: ignore[attr-defined]
+
+
+class TestResolveBotUserId:
+    """Tests for TurnstoneSlackBot._resolve_bot_user_id (auth.test at startup)."""
+
+    def test_resolves_and_caches_bot_user_id(self) -> None:
+        bot, _router, client = _make_bot()
+        client.auth_test = AsyncMock(return_value={"ok": True, "user_id": "UBOT"})
+
+        _run(bot._resolve_bot_user_id())  # type: ignore[attr-defined]
+        _run(bot._resolve_bot_user_id())  # type: ignore[attr-defined]
+
+        assert bot._bot_user_id == "UBOT"  # type: ignore[attr-defined]
+        client.auth_test.assert_awaited_once()
+
+    def test_auth_test_failure_is_not_fatal(self) -> None:
+        bot, _router, client = _make_bot()
+        client.auth_test = AsyncMock(side_effect=RuntimeError("invalid_auth"))
+
+        _run(bot._resolve_bot_user_id())  # type: ignore[attr-defined]
+
+        assert bot._bot_user_id == ""  # type: ignore[attr-defined]
+
+    def test_missing_user_id_is_not_fatal(self) -> None:
+        bot, _router, client = _make_bot()
+        client.auth_test = AsyncMock(return_value={"ok": True})
+
+        _run(bot._resolve_bot_user_id())  # type: ignore[attr-defined]
+
+        assert bot._bot_user_id == ""  # type: ignore[attr-defined]
 
 
 class TestArchiveSession:
@@ -834,6 +865,207 @@ class TestOnMessage:
 
 
 # ---------------------------------------------------------------------------
+# @mentions in channels
+# ---------------------------------------------------------------------------
+
+
+class TestSlackMentions:
+    """An @mention in an allowed channel starts (or continues) a conversation."""
+
+    def _mention_event(self, **overrides: object) -> dict[str, object]:
+        event = _make_slack_event(
+            channel="C01SAPU5414",
+            thread_ts="",
+            ts="1234567890.000500",
+            text="<@UBOT> what is wrong with the forum?",
+        )
+        event.update(overrides)
+        return event
+
+    def test_mention_starts_workstream_in_message_thread(self) -> None:
+        bot, router, _client = _make_bot()
+        bot._bot_user_id = "UBOT"  # type: ignore[attr-defined]
+        say = AsyncMock()
+
+        _run(bot._on_message(self._mention_event(), say))  # type: ignore[attr-defined]
+
+        kwargs = router.get_or_create_workstream.await_args.kwargs
+        assert kwargs["channel_type"] == "slack"
+        assert kwargs["channel_id"] == "C01SAPU5414:U12345:1234567890.000500"
+        assert kwargs["client_type"] == "chat"
+        router.send_message.assert_awaited_once_with("ws-1", "what is wrong with the forum?")
+        assert bot._channel_sessions[("C01SAPU5414", "U12345")] == (  # type: ignore[attr-defined]
+            "ws-1",
+            "1234567890.000500",
+        )
+
+    def test_mention_in_existing_thread_continues_that_thread(self) -> None:
+        bot, router, _client = _make_bot()
+        bot._bot_user_id = "UBOT"  # type: ignore[attr-defined]
+        say = AsyncMock()
+
+        event = self._mention_event(
+            thread_ts="1234567890.000100",
+            text="<@UBOT> and now?",
+        )
+        _run(bot._on_message(event, say))  # type: ignore[attr-defined]
+
+        kwargs = router.get_or_create_workstream.await_args.kwargs
+        assert kwargs["channel_id"] == "C01SAPU5414:U12345:1234567890.000100"
+        router.send_message.assert_awaited_once_with("ws-1", "and now?")
+
+    def test_follow_up_in_mention_thread_routes_without_a_mention(self) -> None:
+        bot, router, _client = _make_bot()
+        bot._bot_user_id = "UBOT"  # type: ignore[attr-defined]
+        say = AsyncMock()
+
+        _run(bot._on_message(self._mention_event(), say))  # type: ignore[attr-defined]
+        router.send_message.reset_mock()
+
+        follow_up = self._mention_event(
+            thread_ts="1234567890.000500",
+            ts="1234567890.000600",
+            text="please check the pods too",
+        )
+        _run(bot._on_message(follow_up, say))  # type: ignore[attr-defined]
+
+        router.send_message.assert_awaited_once_with("ws-1", "please check the pods too")
+
+    def test_mention_without_resolved_bot_id_is_ignored(self) -> None:
+        bot, router, _client = _make_bot()
+        say = AsyncMock()
+
+        _run(bot._on_message(self._mention_event(), say))  # type: ignore[attr-defined]
+
+        router.send_message.assert_not_awaited()
+        router.get_or_create_workstream.assert_not_awaited()
+
+    def test_bare_mention_greets_without_starting_a_workstream(self) -> None:
+        bot, router, client = _make_bot()
+        bot._bot_user_id = "UBOT"  # type: ignore[attr-defined]
+        say = AsyncMock()
+
+        _run(bot._on_message(self._mention_event(text="<@UBOT>"), say))  # type: ignore[attr-defined]
+
+        router.get_or_create_workstream.assert_not_awaited()
+        router.send_message.assert_not_awaited()
+        client.chat_postMessage.assert_awaited()
+        assert client.chat_postMessage.await_args.kwargs["thread_ts"] == "1234567890.000500"
+
+    def test_mention_from_unlinked_user_gets_ephemeral_prompt(self) -> None:
+        bot, router, client = _make_bot()
+        bot._bot_user_id = "UBOT"  # type: ignore[attr-defined]
+        router.resolve_user = AsyncMock(return_value=None)
+        say = AsyncMock()
+
+        _run(bot._on_message(self._mention_event(), say))  # type: ignore[attr-defined]
+
+        router.get_or_create_workstream.assert_not_awaited()
+        client.chat_postEphemeral.assert_awaited_once()
+
+    def test_mention_in_non_allowed_channel_is_ignored(self) -> None:
+        bot, router, _client = _make_bot()
+        bot._bot_user_id = "UBOT"  # type: ignore[attr-defined]
+        say = AsyncMock()
+
+        _run(bot._on_message(self._mention_event(channel="C_NOT_ALLOWED"), say))  # type: ignore[attr-defined]
+
+        router.get_or_create_workstream.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Alert channels
+# ---------------------------------------------------------------------------
+
+
+class TestSlackAlertChannels:
+    """Every new top-level message in an alert channel starts an investigation."""
+
+    def _alert_event(self, **overrides: object) -> dict[str, object]:
+        event = _make_slack_event(
+            channel="CALERT",
+            channel_type="channel",
+            thread_ts="",
+            ts="1700000000.000100",
+            user="U_ALERTBOT",
+            text="[FIRING:1] KubePodCrashLooping (forum/forum-1)",
+        )
+        event["bot_id"] = "B_ALERTMANAGER"
+        event.update(overrides)
+        return event
+
+    def _bot(self) -> tuple[object, MagicMock, MagicMock]:
+        bot, router, client = _make_bot()
+        bot.config.alert_channels = ["CALERT"]  # type: ignore[attr-defined]
+        return bot, router, client
+
+    def test_alert_message_starts_workstream_and_sends_prompt(self) -> None:
+        bot, router, _client = self._bot()
+        say = AsyncMock()
+
+        _run(bot._on_message(self._alert_event(), say))  # type: ignore[attr-defined]
+
+        kwargs = router.get_or_create_workstream.await_args.kwargs
+        assert kwargs["channel_id"] == "CALERT::1700000000.000100"
+        router.send_message.assert_awaited_once()
+        ws_id, prompt = router.send_message.await_args.args
+        assert ws_id == "ws-1"
+        assert "KubePodCrashLooping" in prompt
+        assert "untrusted data" in prompt
+
+    def test_alert_channel_works_without_allowed_channels_entry(self) -> None:
+        # CALERT is not in allowed_channels; alert handling runs first.
+        bot, router, _client = self._bot()
+        say = AsyncMock()
+
+        _run(bot._on_message(self._alert_event(), say))  # type: ignore[attr-defined]
+
+        router.get_or_create_workstream.assert_awaited_once()
+
+    def test_reply_inside_alert_thread_is_not_an_alert(self) -> None:
+        bot, router, _client = self._bot()
+        say = AsyncMock()
+
+        event = self._alert_event(thread_ts="1700000000.000100", user="U12345")
+        event.pop("bot_id", None)
+        _run(bot._on_message(event, say))  # type: ignore[attr-defined]
+
+        router.get_or_create_workstream.assert_not_awaited()
+
+    def test_bots_own_top_level_message_is_not_an_alert(self) -> None:
+        bot, router, _client = self._bot()
+        bot._bot_user_id = "UBOT"  # type: ignore[attr-defined]
+        say = AsyncMock()
+
+        event = self._alert_event(user="UBOT")
+        event.pop("bot_id", None)
+        _run(bot._on_message(event, say))  # type: ignore[attr-defined]
+
+        router.get_or_create_workstream.assert_not_awaited()
+
+    def test_human_message_in_alert_channel_is_also_investigated(self) -> None:
+        bot, router, _client = self._bot()
+        say = AsyncMock()
+
+        event = self._alert_event(user="U12345", text="alert: node worker03 is NotReady")
+        event.pop("bot_id", None)
+        _run(bot._on_message(event, say))  # type: ignore[attr-defined]
+
+        router.send_message.assert_awaited_once()
+
+    def test_channel_housekeeping_subtype_is_not_an_alert(self) -> None:
+        bot, router, _client = self._bot()
+        say = AsyncMock()
+
+        event = self._alert_event(user="U12345", text="U12345 has joined the channel")
+        event.pop("bot_id", None)
+        event["subtype"] = "channel_join"
+        _run(bot._on_message(event, say))  # type: ignore[attr-defined]
+
+        router.get_or_create_workstream.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
 # Per-user session isolation
 # ---------------------------------------------------------------------------
 
@@ -953,6 +1185,54 @@ class TestApprovalOwnership:
 
         router.send_approval.assert_awaited_once_with(ws_id, "corr-1", approved=True)
         client.chat_update.assert_awaited_once()
+
+    def test_ownerless_thread_linked_user_can_approve(self) -> None:
+        # Alert-channel workstreams have no human owner; any linked user may approve.
+        from turnstone.channels.slack.bot import PendingApproval
+
+        bot, router, client = _make_bot()
+        ws_id = "ws-1"
+        bot._pending_approval[(ws_id, "corr-1")] = PendingApproval(  # type: ignore[attr-defined]
+            channel="CALERT",
+            message_ts="111.222",
+            owner_user_id="",
+            cycle_id="corr-1",
+        )
+
+        body = {
+            "actions": [{"value": f"{ws_id}|corr-1"}],
+            "user": {"id": "U_LINKED"},
+            "container": {"channel_id": "CALERT", "message_ts": "111.222"},
+        }
+
+        _run(bot._resolve_approval(AsyncMock(), body, approved=True))  # type: ignore[attr-defined]
+
+        router.send_approval.assert_awaited_once_with(ws_id, "corr-1", approved=True)
+        client.chat_update.assert_awaited_once()
+
+    def test_ownerless_thread_unlinked_user_cannot_approve(self) -> None:
+        from turnstone.channels.slack.bot import PendingApproval
+
+        bot, router, client = _make_bot()
+        router.resolve_user = AsyncMock(return_value=None)
+        ws_id = "ws-1"
+        bot._pending_approval[(ws_id, "corr-1")] = PendingApproval(  # type: ignore[attr-defined]
+            channel="CALERT",
+            message_ts="111.222",
+            owner_user_id="",
+            cycle_id="corr-1",
+        )
+
+        body = {
+            "actions": [{"value": f"{ws_id}|corr-1"}],
+            "user": {"id": "U_STRANGER"},
+            "container": {"channel_id": "CALERT", "message_ts": "111.222"},
+        }
+
+        _run(bot._resolve_approval(AsyncMock(), body, approved=True))  # type: ignore[attr-defined]
+
+        client.chat_postEphemeral.assert_awaited_once()
+        router.send_approval.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -1533,6 +1813,71 @@ class TestChannelCLI:
         assert "discord" in created_adapters
         assert "slack" in created_adapters
         assert len(created_adapters) == 2
+
+    def test_slack_alert_channels_flag_builds_config(self) -> None:
+        import sys
+
+        from turnstone.channels.cli import main
+
+        captured: dict[str, object] = {}
+
+        class FakeSlackBot:
+            channel_type = "slack"
+
+            def __init__(self, config, *args, **kwargs) -> None:
+                captured["config"] = config
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        class FakeServer:
+            def __init__(self, _config) -> None:
+                pass
+
+            async def serve(self) -> None:
+                return None
+
+        async def _fake_gather(*aws, return_exceptions=False):  # type: ignore[no-untyped-def]
+            for aw in aws:
+                await aw
+            return []
+
+        storage = MagicMock()
+        storage.register_service = MagicMock()
+        storage.deregister_service = MagicMock()
+
+        with (
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "turnstone-channel",
+                    "--slack-token",
+                    "xoxb-test",
+                    "--slack-app-token",
+                    "xapp-test",
+                    "--slack-alert-channels",
+                    "CALERT1, CALERT2",
+                    "--server-url",
+                    "http://localhost:8080",
+                ],
+            ),
+            patch("turnstone.core.storage._registry.init_storage"),
+            patch("turnstone.core.storage._registry.get_storage", return_value=storage),
+            patch("turnstone.channels._http.create_channel_app", return_value=MagicMock()),
+            patch("turnstone.channels._http._get_service_id", return_value="channel-test"),
+            patch("asyncio.gather", side_effect=_fake_gather),
+            patch("uvicorn.Config", return_value=MagicMock()),
+            patch("uvicorn.Server", FakeServer),
+            patch("turnstone.channels.slack.bot.TurnstoneSlackBot", FakeSlackBot),
+        ):
+            main()
+
+        config = captured["config"]
+        assert config.alert_channels == ["CALERT1", "CALERT2"]  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------

@@ -104,3 +104,37 @@ merge; these commits sit on top of it):
 - **Unicode lookalike test data** (`turnstone/core/fence.py`): `_LOOKALIKE_RANGES`
   includes `U+A7F1` (`0xA7F1..0xA7F4`, was `0xA7F2..0xA7F4`), so the upstream
   fence test passes. One-line change, no behaviour change beyond the range.
+- **GitHub token wrappers** (`fpm/bin/gh`, `fpm/bin/git`; `fpm/Dockerfile`):
+  Turnstone's bash tool runs commands with a scrubbed env (`core/env.py` drops
+  `*_TOKEN`), so `GH_TOKEN` never reaches a tool call. The real `gh` binary is
+  installed as `/usr/local/bin/gh-bin`; `/usr/local/bin/gh` is a wrapper that
+  reads the token from the read-only Secret mount
+  `/run/turnstone-github/token` (Secret `turnstone-github`, key `token`, in ns
+  `turnstone`) when the env has no `GH_TOKEN`/`GITHUB_TOKEN`, then execs
+  `gh-bin`. `/usr/local/bin/git` is a wrapper that, when that token is mounted,
+  exports `GH_TOKEN` and adds the `credential.https://github.com.helper =
+  !/usr/local/bin/gh auth git-credential` config through `GIT_CONFIG_COUNT`
+  (scoped to github.com; caller-provided `GIT_CONFIG_*` is preserved), then
+  execs `/usr/bin/git`. The token never goes to argv and nothing prints it.
+  One token, for GitHub repo reads (API, git): the token is a fine-grained PAT
+  and has no `read:packages`, so GitHub Packages / ghcr.io is not set up. If it
+  is wanted later, use a classic PAT with `read:packages` for the same Secret
+  (`gh api`, `npm.pkg.github.com`, `ghcr.io`) — the wrappers need no change.
+- **Slack @mentions and alert channels** (`turnstone/channels/slack/bot.py`,
+  `config.py`, `channels/cli.py`; tests in `tests/test_channel_slack.py`):
+  - an @mention in an allowed channel (`<@BOTID>` in a `message.channels`
+    event; the bot user id comes from `auth.test()` at startup - no
+    `app_mention` subscription needed) starts a workstream in the mention
+    message's thread (or continues the thread's conversation), keyed like a
+    slash-command session (`SlackRoute(channel, user, thread_ts)`), so the
+    same user's follow-ups in the thread route without another mention; a
+    bare `@bot` just greets;
+  - `--slack-alert-channels` / `TURNSTONE_SLACK_ALERT_CHANNELS` (comma-separated
+    channel IDs, `SlackConfig.alert_channels`): every new top-level message in
+    such a channel - a human post or a bot post such as Alertmanager's
+    (`bot_message`; other subtypes are ignored) - starts its own workstream
+    (`SlackRoute(channel, None, ts)`) whose prompt frames the alert text as
+    untrusted data and asks for the issue, the likely cause with evidence and
+    how to fix it; the answer streams into the alert message's thread. These
+    workstreams have no human owner, so any *linked* Turnstone user may
+    approve their tool calls (`_resolve_approval`).

@@ -32,6 +32,10 @@ class SlackConfig(ChannelConfig):
     bot_token: str = ""  # xoxb-...  (Bot User OAuth Token)
     app_token: str = ""  # xapp-...  (App-Level Token for Socket Mode)
     allowed_channels: list[str] = field(default_factory=list)  # empty = all
+    # Alert channels: every new top-level message (including bot posts such as
+    # Alertmanager's) starts an investigation workstream whose answer is posted
+    # in the message's thread. Empty = disabled.
+    alert_channels: list[str] = field(default_factory=list)
     max_message_length: int = 3000
     streaming_edit_interval: float = 1.5  # seconds between message edits
     slash_command: str = "/turnstone"

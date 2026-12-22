@@ -163,7 +163,11 @@ jobs:
         run: |
           image="${IMAGE}@${{ steps.build.outputs.digest }}"
           docker run --rm --entrypoint /bin/sh "$image" -ec \
-            'id turnstone && for b in tini kubectl helm kustomize yq logcli promtool gh prom-query loki-query git node jq; do command -v "$b" || exit 1; done'
+            'id turnstone && for b in tini kubectl helm kustomize yq logcli promtool gh gh-bin prom-query loki-query git node jq; do command -v "$b" || exit 1; done'
+          # GitHub wrappers: /usr/local/bin/gh is the fpm wrapper around gh-bin, /usr/local/bin/git the
+          # git wrapper; with no token mounted they must still run the real CLIs unchanged.
+          docker run --rm --entrypoint /bin/sh "$image" -ec \
+            'test -x /usr/local/bin/gh && test -x /usr/local/bin/git && test -x /usr/local/bin/gh-bin && gh --version >/dev/null && git --version >/dev/null'
           docker run --rm --entrypoint /bin/sh "$image" -ec 'test -x /usr/local/bin/entrypoint.sh'
           docker run --rm --entrypoint /bin/sh "$image" -ec \
             'grep -q "discovery_base_url" /app/turnstone/core/model_registry.py'

@@ -95,6 +95,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("TURNSTONE_SLACK_SLASH_COMMAND", "/turnstone"),
         help="Slack slash command name (default: /turnstone)",
     )
+    parser.add_argument(
+        "--slack-alert-channels",
+        default=os.environ.get("TURNSTONE_SLACK_ALERT_CHANNELS", ""),
+        help="Comma-separated Slack channel IDs where every new message (an alert) "
+        "starts an investigation workstream (default: none)",
+    )
 
     # -- HTTP server ---------------------------------------------------------
     parser.add_argument(
@@ -283,6 +289,7 @@ def _build_adapters(
             bot_token=args.slack_token,
             app_token=args.slack_app_token,
             allowed_channels=[c.strip() for c in args.slack_channels.split(",") if c.strip()],
+            alert_channels=[c.strip() for c in args.slack_alert_channels.split(",") if c.strip()],
             slash_command=args.slack_slash_command,
         )
         slack_bot = TurnstoneSlackBot(

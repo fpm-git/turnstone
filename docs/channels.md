@@ -157,6 +157,7 @@ TURNSTONE_SLACK_TOKEN=xoxb-...        # Bot User OAuth Token
 TURNSTONE_SLACK_APP_TOKEN=xapp-...    # App-Level Token (Socket Mode)
 TURNSTONE_SLACK_CHANNELS=             # optional, comma-separated channel IDs
 TURNSTONE_SLACK_SLASH_COMMAND=/turnstone
+TURNSTONE_SLACK_ALERT_CHANNELS=       # optional, comma-separated alert channel IDs
 ```
 
 **CLI flags** (bare-metal):
@@ -178,8 +179,24 @@ both and the gateway hosts both adapters in one process.
   scoped to that DM; the slash command is not required.
 - **Slash command**: `/turnstone <message>` in any channel the bot can
   see starts a per-user channel session.
+- **@mention** the bot in an allowed channel to start a conversation in the
+  message's thread (or continue the thread's conversation); the same user's
+  follow-up messages in that thread route without another mention. The bot
+  recognises `<@BOTID>` in `message.channels` events — no `app_mention`
+  subscription is needed (the bot user id comes from `auth.test()` at
+  startup; a bare `@bot` just greets).
+- **Alert channels** (`--slack-alert-channels` /
+  `TURNSTONE_SLACK_ALERT_CHANNELS`, comma-separated channel IDs): every new
+  top-level message in such a channel — a human post or a bot post such as
+  Alertmanager's — starts its own investigation workstream, whose prompt
+  frames the alert text as untrusted data and asks for the issue, the likely
+  cause with evidence, and how to fix it. The answer streams into the alert
+  message's thread; replies inside that thread are not new alerts. These
+  workstreams have no human owner, so any *linked* Turnstone user may
+  approve their tool calls.
 - Tool approvals render as Slack **Block Kit** buttons; only the user
-  who owns the workstream can approve/reject.
+  who owns the workstream can approve/reject (or, for an ownerless
+  alert-channel workstream, any linked user).
 - Notifications and reply routing work identically to Discord.
 - Session recovery: persisted channel routes are re-subscribed when the
   bot restarts, so existing Slack conversations keep flowing.
@@ -280,6 +297,7 @@ still requiring manual approval for others).
 | `--slack-token` | `TURNSTONE_SLACK_TOKEN` | — | Slack Bot User OAuth token (`xoxb-…`, required to enable Slack) |
 | `--slack-app-token` | `TURNSTONE_SLACK_APP_TOKEN` | — | Slack App-Level token (`xapp-…`, required with `--slack-token`) |
 | `--slack-channels` | `TURNSTONE_SLACK_CHANNELS` | empty (all) | Comma-separated Slack channel IDs to allow |
+| `--slack-alert-channels` | `TURNSTONE_SLACK_ALERT_CHANNELS` | empty (off) | Comma-separated Slack channel IDs where every new top-level message (a human post or a bot post such as Alertmanager's) starts an investigation workstream answered in the message's thread |
 | `--slack-slash-command` | `TURNSTONE_SLACK_SLASH_COMMAND` | `/turnstone` | Slash command name registered in the Slack app |
 | `--server-url` | `TURNSTONE_SERVER_URL` | `http://localhost:8080` | Server URL (single-node) |
 | `--console-url` | `TURNSTONE_CONSOLE_URL` | — | Console URL (multi-node routing proxy) |
