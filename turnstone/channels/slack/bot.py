@@ -208,6 +208,7 @@ class StreamingMessage:
     thread_ts: str = ""
     max_length: int = 3000
     edit_interval: float = 1.5
+    initial_message_ts: str = ""
 
     _ts: str = field(default="", init=False, repr=False)
     _buffer: list[str] = field(default_factory=list, init=False, repr=False)
@@ -217,6 +218,9 @@ class StreamingMessage:
     _display: str = field(default="", init=False, repr=False)
     _last_edit: float = field(default=0.0, init=False, repr=False)
     _finalized_text: str | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._ts = self.initial_message_ts
 
     @property
     def message_ts(self) -> str:
@@ -344,6 +348,9 @@ class TurnstoneSlackBot:
         self._subscribed_ws: set[str] = set()
         self._sse_tasks: dict[str, asyncio.Task[None]] = {}
         self._streaming: dict[str, StreamingMessage] = {}
+        # One transient status message per workstream. The first content event
+        # edits this in place instead of leaving a separate "Thinking..." reply.
+        self._thinking_messages: dict[str, tuple[str, str, str]] = {}
 
         # Keyed by (ws_id, cycle_id) — one entry per approval MESSAGE.
         # Parallel task agents make several cycles live per ws at once;
@@ -1327,6 +1334,7 @@ class TurnstoneSlackBot:
         """
         self._subscribed_ws.discard(ws_id)
         self._streaming.pop(ws_id, None)
+        self._thinking_messages.pop(ws_id, None)
         self._pop_ws_approvals(ws_id)
         self._clear_notification_tracking_for_ws(ws_id)
 
@@ -1386,10 +1394,13 @@ class TurnstoneSlackBot:
         event: ServerEvent,
     ) -> None:
         """Dispatch a typed server event to its per-event handler."""
-        if isinstance(event, (ThinkingStartEvent, ThinkingStopEvent)):
-            return
-
-        if isinstance(event, ContentEvent):
+        if isinstance(event, ThinkingStartEvent):
+            await self._handle_thinking_start(ws_id, route)
+        elif isinstance(event, ThinkingStopEvent):
+            # Keep the status visible until content arrives, avoiding a
+            # delete/repost gap if the model is switching to a tool call.
+            pass
+        elif isinstance(event, ContentEvent):
             await self._handle_content(ws_id, route, event)
         elif isinstance(event, ApproveRequestEvent):
             await self._handle_approve_request(ws_id, route, event)
@@ -1400,7 +1411,30 @@ class TurnstoneSlackBot:
         elif isinstance(event, StreamEndEvent):
             await self._handle_stream_end(ws_id)
         elif isinstance(event, ErrorEvent):
-            await self._handle_error(route, event)
+            await self._handle_error(ws_id, route, event)
+
+    async def _handle_thinking_start(self, ws_id: str, route: SlackRoute) -> None:
+        previous = self._thinking_messages.pop(ws_id, None)
+        if previous is not None:
+            with contextlib.suppress(Exception):
+                await self._client.chat_delete(channel=previous[0], ts=previous[2])
+
+        try:
+            response = await self._client.chat_postMessage(
+                channel=route.channel,
+                thread_ts=route.thread_ts or None,
+                text=":hourglass_flowing_sand: Working on it…",
+            )
+        except Exception:
+            log.debug("slack.thinking_start_send_failed", ws_id=ws_id, exc_info=True)
+            return
+
+        if response.get("ok") and response.get("ts"):
+            self._thinking_messages[ws_id] = (
+                route.channel,
+                route.thread_ts or "",
+                str(response["ts"]),
+            )
 
     async def _handle_content(self, ws_id: str, route: SlackRoute, event: ContentEvent) -> None:
         slack_channel = route.channel
@@ -1414,12 +1448,21 @@ class TurnstoneSlackBot:
             # the conversation to a different thread).
             if sm is not None:
                 await sm.finalize()
+            thinking = self._thinking_messages.pop(ws_id, None)
+            initial_message_ts = ""
+            if thinking is not None:
+                if thinking[0] == slack_channel and thinking[1] == thread_ts:
+                    initial_message_ts = thinking[2]
+                else:
+                    with contextlib.suppress(Exception):
+                        await self._client.chat_delete(channel=thinking[0], ts=thinking[2])
             sm = StreamingMessage(
                 client=self._client,
                 channel=slack_channel,
                 thread_ts=thread_ts,
                 max_length=self.config.max_message_length,
                 edit_interval=self.config.streaming_edit_interval,
+                initial_message_ts=initial_message_ts,
             )
             self._streaming[ws_id] = sm
         await sm.append(event.text)
@@ -1558,6 +1601,15 @@ class TurnstoneSlackBot:
         sm = self._streaming.pop(ws_id, None)
         if sm is not None:
             await sm.finalize()
+        else:
+            thinking = self._thinking_messages.pop(ws_id, None)
+            if thinking is not None:
+                with contextlib.suppress(Exception):
+                    await self._client.chat_update(
+                        channel=thinking[0],
+                        ts=thinking[2],
+                        text=":warning: No response was returned.",
+                    )
 
         # Pop the notification-reply override so subsequent turns on this ws
         # default back to the session route.  Without the pop, one notification
@@ -1575,10 +1627,23 @@ class TurnstoneSlackBot:
 
         self._pop_ws_approvals(ws_id)
 
-    async def _handle_error(self, route: SlackRoute, event: ErrorEvent) -> None:
+    async def _handle_error(self, ws_id: str, route: SlackRoute, event: ErrorEvent) -> None:
         # Error text can embed user/model-authored fragments (tool output,
         # provider messages) — escape the field before interpolation.
         safe_msg = _escape_mrkdwn(event.message[:500]) if event.message else "An error occurred"
+        thinking = self._thinking_messages.pop(ws_id, None)
+        if (
+            thinking is not None
+            and thinking[0] == route.channel
+            and thinking[1] == (route.thread_ts or "")
+        ):
+            with contextlib.suppress(Exception):
+                await self._client.chat_update(
+                    channel=route.channel,
+                    ts=thinking[2],
+                    text=f"*Error:* {safe_msg}",
+                )
+            return
         await self._client.chat_postMessage(
             channel=route.channel,
             thread_ts=route.thread_ts or None,

@@ -1412,6 +1412,40 @@ class TestWsEventDispatch:
 
         assert "ws-1" in bot._streaming  # type: ignore[attr-defined]
 
+    def test_thinking_status_is_reused_for_streamed_content(self) -> None:
+        from turnstone.channels.slack.routes import SlackRoute
+        from turnstone.sdk.events import ContentEvent, ThinkingStartEvent
+
+        bot, client = self._make_ws_bot()
+        client.chat_postMessage.return_value = {"ok": True, "ts": "thinking-ts"}
+        route = SlackRoute(channel="C1", user_id="U1", thread_ts="123.456")
+
+        _run(bot._on_ws_event("ws-1", route, ThinkingStartEvent(ws_id="ws-1")))  # type: ignore[attr-defined]
+        _run(bot._on_ws_event("ws-1", route, ContentEvent(ws_id="ws-1", text="Hello")))  # type: ignore[attr-defined]
+
+        status = client.chat_postMessage.await_args
+        assert "Working on it" in status.kwargs["text"]
+        streaming = bot._streaming["ws-1"]  # type: ignore[attr-defined]
+        assert streaming.message_ts == "thinking-ts"
+        assert not bot._thinking_messages  # type: ignore[attr-defined]
+
+    def test_thinking_start_replaces_prior_status(self) -> None:
+        from turnstone.channels.slack.routes import SlackRoute
+        from turnstone.sdk.events import ThinkingStartEvent
+
+        bot, client = self._make_ws_bot()
+        client.chat_postMessage.side_effect = [
+            {"ok": True, "ts": "first-ts"},
+            {"ok": True, "ts": "second-ts"},
+        ]
+        route = SlackRoute(channel="C1", user_id="U1", thread_ts="123.456")
+
+        _run(bot._on_ws_event("ws-1", route, ThinkingStartEvent(ws_id="ws-1")))  # type: ignore[attr-defined]
+        _run(bot._on_ws_event("ws-1", route, ThinkingStartEvent(ws_id="ws-1")))  # type: ignore[attr-defined]
+
+        client.chat_delete.assert_awaited_once_with(channel="C1", ts="first-ts")
+        assert bot._thinking_messages["ws-1"][-1] == "second-ts"  # type: ignore[attr-defined]
+
     def test_stream_end_finalizes_streaming(self) -> None:
         from turnstone.channels.slack.routes import SlackRoute
         from turnstone.sdk.events import ContentEvent, StreamEndEvent
@@ -1448,6 +1482,25 @@ class TestWsEventDispatch:
         client.chat_postMessage.assert_awaited_once()
         text = client.chat_postMessage.call_args[1]["text"]
         assert "Something went wrong" in text
+
+    def test_error_event_replaces_thinking_status(self) -> None:
+        from turnstone.channels.slack.routes import SlackRoute
+        from turnstone.sdk.events import ErrorEvent, ThinkingStartEvent
+
+        bot, client = self._make_ws_bot()
+        client.chat_postMessage.return_value = {"ok": True, "ts": "thinking-ts"}
+        route = SlackRoute(channel="C1", user_id="U1", thread_ts="123.456")
+
+        _run(bot._on_ws_event("ws-1", route, ThinkingStartEvent(ws_id="ws-1")))  # type: ignore[attr-defined]
+        _run(
+            bot._on_ws_event(  # type: ignore[attr-defined]
+                "ws-1", route, ErrorEvent(ws_id="ws-1", message="Provider timed out")
+            )
+        )
+
+        client.chat_update.assert_awaited_once()
+        assert "Provider timed out" in client.chat_update.await_args.kwargs["text"]
+        assert client.chat_postMessage.await_count == 1
 
     def test_approve_request_auto_approve(self) -> None:
         from turnstone.channels._routing import PolicyVerdict
