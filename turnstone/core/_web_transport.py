@@ -67,9 +67,17 @@ def _map_errors() -> Iterator[None]:
 
 
 class _PinnedBackend(httpcore2.NetworkBackend):
-    def __init__(self, hostname: str, port: int, addresses: tuple[IPAddress, ...]) -> None:
+    def __init__(
+        self,
+        hostname: str,
+        port: int,
+        addresses: tuple[IPAddress, ...],
+        equivalent_port: int | None = None,
+    ) -> None:
         self._hostname = hostname
-        self._port = port
+        self._ports = {port}
+        if equivalent_port is not None:
+            self._ports.add(equivalent_port)
         self._addresses = addresses
         self._backend = httpcore2.SyncBackend()
 
@@ -81,7 +89,7 @@ class _PinnedBackend(httpcore2.NetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[httpcore2.SOCKET_OPTION] | None = None,
     ) -> httpcore2.NetworkStream:
-        if host != self._hostname or port != self._port:
+        if host != self._hostname or port not in self._ports:
             raise httpcore2.ConnectError("Connection target has no matching address screen")
         deadline = None if timeout is None else monotonic() + timeout
         error: httpcore2.ConnectError | httpcore2.ConnectTimeout = httpcore2.ConnectError(
@@ -151,10 +159,18 @@ class PinnedTransport(httpx2.BaseTransport):
             raise ValueError("Blocked: URL has no matching screened addresses")
         self.close()
         self._url = parsed
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        default_port = 443 if parsed.scheme == "https" else 80
+        port = parsed.port if parsed.port is not None else default_port
         self._pool = httpcore2.ConnectionPool(
             ssl_context=self._ssl_context,
-            network_backend=_PinnedBackend(hostname, port, addresses),
+            # httpcore versions differ on whether an explicit :0 reaches the
+            # backend as 0 or as the scheme's default port.
+            network_backend=_PinnedBackend(
+                hostname,
+                port,
+                addresses,
+                equivalent_port=default_port if parsed.port == 0 else None,
+            ),
         )
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
