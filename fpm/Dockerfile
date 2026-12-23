@@ -23,6 +23,8 @@ ARG LOGCLI_VERSION=v3.7.11
 ARG KUBECTL_VERSION=v1.36.5
 ARG HELM_VERSION=v4.3.3
 ARG KUSTOMIZE_VERSION=v5.8.3
+# Matches the version pinned by Floatplane-helm's manifests CI.
+ARG KUBECONFORM_VERSION=v0.6.7
 ARG YQ_VERSION=v4.55.1
 ARG PROMETHEUS_VERSION=3.17.0
 ARG GH_VERSION=2.108.0
@@ -47,6 +49,10 @@ RUN curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-${TARGETARCH}.tar
 # kustomize
 RUN curl -fsSL "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2F${KUSTOMIZE_VERSION}/kustomize_${KUSTOMIZE_VERSION}_linux_${TARGETARCH}.tar.gz" \
       | tar -xz -C /out/bin && chmod 0755 /out/bin/kustomize
+
+# kubeconform (Floatplane-helm scripts/validate-manifests.sh needs it)
+RUN curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-${TARGETARCH}.tar.gz" \
+      | tar -xz -C /out/bin kubeconform && chmod 0755 /out/bin/kubeconform
 
 # yq (mikefarah)
 RUN curl -fsSL "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_${TARGETARCH}" \

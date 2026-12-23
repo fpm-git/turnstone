@@ -3,8 +3,8 @@
 This fork stays synchronized with `turnstonelabs/turnstone:main` and builds a
 derivative image at `ghcr.io/fpm-git/turnstone-ops` (`fpm/Dockerfile`), extending
 the upstream `ghcr.io/turnstonelabs/turnstone:<version>` image with the ops,
-observability and Git CLIs (`tini`, `kubectl`, `helm`, `kustomize`, `yq`, `logcli`,
-`promtool`, `gh`), a dev toolchain (`git`, `nodejs`, `npm`, `gcc`/`make`, `pytest`,
+observability and Git CLIs (`tini`, `kubectl`, `helm`, `kustomize`, `kubeconform`,
+`yq`, `logcli`, `promtool`, `gh`), a dev toolchain (`git`, `nodejs`, `npm`, `gcc`/`make`, `pytest`,
 `ruff`, ...) and the `prom-query` / `loki-query` wrappers in `bin/`.
 
 ## Image tags
@@ -42,7 +42,8 @@ daily schedule and `workflow_dispatch` (merge upstream `main`, then rebuild;
 Build-arg defaults in `fpm/Dockerfile` are the verified 2026-12-20 releases
 (`KUBECTL_VERSION=v1.36.5`, `HELM_VERSION=v4.3.3`, `KUSTOMIZE_VERSION=v5.8.3`,
 `YQ_VERSION=v4.55.1`, `PROMETHEUS_VERSION=3.17.0`, `GH_VERSION=2.108.0`,
-`LOGCLI_VERSION=v3.7.11`, `TINI_VERSION=v0.19.0`). Update them with a commit to
+`LOGCLI_VERSION=v3.7.11`, `TINI_VERSION=v0.19.0`; `KUBECONFORM_VERSION=v0.6.7`
+matches Floatplane-helm CI). Update them with a commit to
 `fpm/Dockerfile` (or pass build-args); the push triggers a rebuild.
 
 Note the URL forms: `KUSTOMIZE_VERSION` carries a `v` (tag `kustomize/v5.8.3`,

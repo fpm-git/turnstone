@@ -163,7 +163,7 @@ jobs:
         run: |
           image="${IMAGE}@${{ steps.build.outputs.digest }}"
           docker run --rm --entrypoint /bin/sh "$image" -ec \
-            'id turnstone && for b in tini kubectl helm kustomize yq logcli promtool gh gh-bin prom-query loki-query git node jq; do command -v "$b" || exit 1; done'
+            'id turnstone && for b in tini kubectl helm kustomize kubeconform yq logcli promtool gh gh-bin prom-query loki-query git node jq; do command -v "$b" || exit 1; done'
           # GitHub wrappers: /usr/local/bin/gh is the fpm wrapper around gh-bin, /usr/local/bin/git the
           # git wrapper; with no token mounted they must still run the real CLIs unchanged.
           docker run --rm --entrypoint /bin/sh "$image" -ec \
