@@ -7,9 +7,8 @@
 # external user interacts with its UI.
 #
 # This file overrides only what Turnstone needs on top of SearxNG's upstream
-# defaults. `use_default_settings: true` keeps the full ~200-engine default
-# mix (DuckDuckGo, Wikipedia, Stack Overflow, GitHub, arXiv, …); set
-# `tools.searxng_engines` in Turnstone to narrow it per query.
+# defaults. The curated engine list avoids loading unused or fragile scrapers
+# and keeps the upstream definitions for engines that remain selected.
 #
 # Exposing this instance publicly (publishing its port or fronting it with your
 # own reverse proxy)? Then set a real `secret_key`, weigh enabling the limiter
@@ -17,7 +16,36 @@
 # obligation that attaches to operators of a network-reachable SearxNG — see
 # docs/docker.md.
 
-use_default_settings: true
+use_default_settings:
+  engines:
+    keep_only:
+      - wikipedia
+      - wikidata
+      - reuters
+      - github
+      - gitlab
+      - mdn
+      - pypi
+      - npm
+      - crates.io
+      - nuget
+      - docker hub
+      - packagist
+      - hackernews
+      - arch linux wiki
+      - gentoo
+      - nixos wiki
+      - arxiv
+      - pubmed
+      - europepmc
+      - crossref
+      - openairepublications
+
+general:
+  debug: false
+  instance_name: "Turnstone Internal Search"
+  contact_url: "https://github.com/fpm-git/turnstone"
+  enable_metrics: true
 
 server:
   # Fixed and intentionally NOT secret: this instance is docker-network-internal,
@@ -29,10 +57,63 @@ server:
   # Turnstone's own internal requests. Do NOT enable it without adding one.
   limiter: false
   public_instance: false
+  image_proxy: false
+  method: "POST"
+  default_http_headers:
+    X-Content-Type-Options: nosniff
+    X-Download-Options: noopen
+    X-Robots-Tag: noindex, nofollow
+    Referrer-Policy: no-referrer
 
 search:
-  # `json` is REQUIRED for the API — a stock SearxNG ships html-only and returns
-  # 403 for `format=json`, which is the single most common new-deployment failure.
+  safe_search: 0
+  autocomplete: ""
+  favicon_resolver: ""
+  default_lang: "en-US"
+  max_page: 2
+  ban_time_on_fail: 15
+  max_ban_time_on_fail: 120
+  suspended_times:
+    SearxEngineTooManyRequests: 600
+    SearxEngineAccessDenied: 900
+    SearxEngineCaptcha: 3600
+    cf_SearxEngineAccessDenied: 86400
+    cf_SearxEngineCaptcha: 1296000
+    recaptcha_SearxEngineCaptcha: 604800
   formats:
-    - html
     - json
+
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 6.0
+  pool_connections: 100
+  retries: 0
+  enable_http2: true
+  using_tor_proxy: false
+
+plugins:
+  searx.plugins.self_info.SXNGPlugin:
+    active: false
+  searx.plugins.hash_plugin.SXNGPlugin:
+    active: false
+  searx.plugins.hostnames.SXNGPlugin:
+    active: false
+  searx.plugins.ahmia_filter.SXNGPlugin:
+    active: false
+  searx.plugins.infinite_scroll.SXNGPlugin:
+    active: false
+
+engines:
+  - name: wikidata
+    disabled: true
+    timeout: 4.0
+  - name: gentoo
+    timeout: 5.0
+  - name: arxiv
+    timeout: 5.0
+  - name: pubmed
+    timeout: 5.0
+  - name: europepmc
+    timeout: 5.0
+  - name: crossref
+    timeout: 5.0

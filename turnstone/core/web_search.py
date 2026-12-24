@@ -86,10 +86,17 @@ class SearXNGClient:
             params["categories"] = category
         if self._engines:
             params["engines"] = self._engines
-        resp = httpx2.get(
+        resp = httpx2.post(
             f"{self._base_url}/search",
-            params=params,
-            timeout=self._timeout,
+            data=params,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": "Turnstone-WebSearch/1.0",
+                "X-Forwarded-For": "127.0.0.1",
+                "X-Real-IP": "127.0.0.1",
+                "X-Forwarded-Proto": "http",
+            },
+            timeout=httpx2.Timeout(min(self._timeout, 9.0), connect=2.0),
         )
         resp.raise_for_status()
         return _format_searxng(resp.json(), query, max_results, reranker=kwargs.get("reranker"))

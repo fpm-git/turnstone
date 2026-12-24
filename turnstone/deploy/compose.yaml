@@ -33,6 +33,9 @@ name: turnstone
 networks:
   turnstone-net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   turnstone-data:
@@ -153,7 +156,16 @@ services:
   # the tag with SEARXNG_IMAGE_TAG in .env.
   # -------------------------------------------------------------------
   searxng:
-    image: searxng/searxng:${SEARXNG_IMAGE_TAG:-latest}
+    image: searxng/searxng:${SEARXNG_IMAGE_TAG:-2026.12.22-3d7dbb6a3}
+    environment:
+      FORCE_OWNERSHIP: "false"
+      GRANIAN_HOST: "0.0.0.0"
+      GRANIAN_PORT: "8080"
+      GRANIAN_WORKERS: "1"
+      GRANIAN_BLOCKING_THREADS: "8"
+      SEARXNG_LIMITER: "false"
+      SEARXNG_PUBLIC_INSTANCE: "false"
+      SEARXNG_IMAGE_PROXY: "false"
     volumes:
       - ./searxng:/etc/searxng:ro
       - searxng-cache:/var/cache/searxng # favicon + internal SQLite cache (survives restarts)
@@ -166,6 +178,12 @@ services:
       retries: 5
       start_period: 20s
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+          pids: 256
 
   # -------------------------------------------------------------------
   # turnstone-server — Web UI + chat workstreams + LLM interaction.

@@ -350,7 +350,7 @@ provider and consent steps.
 |----------|---------|-------------|
 | `OPENAI_API_KEY` | `dummy` | API key used by model definitions that leave `api_key` empty; a definition saved in the console does not expand `${...}` placeholders. To keep a key out of the environment and the database, mount it as a compose secret and store `secret://file/run/secrets/<name>` in the definition, with `[secrets.file] root = "/run/secrets"` in the shared config (see [Secret references](security.md#secret-references)) |
 | `TURNSTONE_SEARXNG_URL` | `http://searxng:8080` | SearxNG URL for the `web_search` tool (local/vLLM models only; Anthropic/OpenAI use native search). Defaults to the bundled `searxng` service; set to an external instance's URL. To turn web search off, clear `tools.searxng_url` in the admin Settings tab. |
-| `SEARXNG_IMAGE_TAG` | `latest` | Tag for the bundled `searxng/searxng` image |
+| `SEARXNG_IMAGE_TAG` | `2026.12.22-3d7dbb6a3` | Pinned tag for the bundled `searxng/searxng` image; override only after canary testing |
 
 ### Auth & database
 
@@ -415,14 +415,19 @@ The `web_search` tool for local/vLLM models is backed by a self-hosted
 `searxng` service. The Turnstone nodes reach it over the internal docker network at
 `http://searxng:8080` — its API port is **not** published. Its config —
 [`turnstone/deploy/searxng/settings.yml`](../turnstone/deploy/searxng/settings.yml),
-mounted read-only — enables the JSON API and leaves the rate limiter off (the
-limiter would need a separate Valkey/Redis instance). A `searxng-cache` volume
-persists its favicon + internal cache across restarts. Commercial providers
-(Anthropic, OpenAI) use their own native search and never touch this service.
+mounted read-only — exposes a JSON-only API, leaves the API-incompatible rate
+limiter off, caps outbound request time, disables retries, and loads only a
+curated set of API-backed reference, technical, and science engines. The
+adjacent `limiter.toml` configures trusted proxy handling without enabling the
+limiter. A `searxng-cache` volume persists its internal cache across restarts.
+Commercial providers (Anthropic, OpenAI) use their own native search and never
+touch this service.
 
 Point at an existing SearxNG instead of the bundled one with `TURNSTONE_SEARXNG_URL`,
-or narrow the engines via `tools.searxng_engines` in the admin Settings tab (e.g.
-`duckduckgo,wikipedia`).
+or narrow the engines via `tools.searxng_engines` in the admin Settings tab
+(for example `wikipedia,github,arxiv`). The default profile intentionally omits
+scraped consumer engines that commonly CAPTCHA or suspend shared datacenter
+egress IPs.
 
 **SearxNG web UI.** Caddy can also serve SearxNG's own search/Preferences UI on a
 dedicated port. The dev stack publishes it at **`https://localhost:8444`** bound to

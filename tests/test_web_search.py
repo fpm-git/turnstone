@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs
 
 import httpx2
 import mcp.types as mcp_types
@@ -45,17 +46,17 @@ SEARXNG_JSON = {
 }
 
 
-def _mock_httpx2_get(handler):
-    """Patch target for ``web_search.httpx2.get`` that routes the call through a
+def _mock_httpx2_post(handler):
+    """Patch target for ``web_search.httpx2.post`` that routes the call through a
     real ``httpx2.MockTransport``. The request flows through genuine httpx2 URL/
     param encoding and response parsing — a true boundary, not a bare MagicMock.
     """
     client = httpx2.Client(transport=httpx2.MockTransport(handler))
 
-    def _get(url, **kwargs):
-        return client.get(url, **kwargs)
+    def _post(url, **kwargs):
+        return client.post(url, **kwargs)
 
-    return _get
+    return _post
 
 
 # ---------------------------------------------------------------------------
@@ -134,10 +135,13 @@ class TestSearXNGClient:
 
         def handler(request: httpx2.Request) -> httpx2.Response:
             captured["url"] = str(request.url)
-            captured["params"] = dict(request.url.params)
+            captured["params"] = {
+                key: values[-1]
+                for key, values in parse_qs(request.content.decode()).items()
+            }
             return httpx2.Response(200, json=SEARXNG_JSON)
 
-        with patch("turnstone.core.web_search.httpx2.get", _mock_httpx2_get(handler)):
+        with patch("turnstone.core.web_search.httpx2.post", _mock_httpx2_post(handler)):
             client = SearXNGClient(
                 "http://searxng:8080", engines="duckduckgo,wikipedia", timeout=10
             )
@@ -150,26 +154,40 @@ class TestSearXNGClient:
         assert captured["params"]["engines"] == "duckduckgo,wikipedia"
         assert "[Python.org](https://python.org)" in out
 
+    def test_request_identifies_trusted_internal_caller(self):
+        captured: dict = {}
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            captured["headers"] = request.headers
+            return httpx2.Response(200, json={"results": []})
+
+        with patch("turnstone.core.web_search.httpx2.post", _mock_httpx2_post(handler)):
+            SearXNGClient("http://searxng:8080").search("q")
+
+        assert captured["headers"]["x-forwarded-for"] == "127.0.0.1"
+        assert captured["headers"]["x-real-ip"] == "127.0.0.1"
+        assert captured["headers"]["x-forwarded-proto"] == "http"
+
     def test_category_it_maps_to_categories(self):
         captured: dict = {}
 
         def handler(request: httpx2.Request) -> httpx2.Response:
-            captured["params"] = dict(request.url.params)
+            captured["params"] = parse_qs(request.content.decode())
             return httpx2.Response(200, json={"results": []})
 
-        with patch("turnstone.core.web_search.httpx2.get", _mock_httpx2_get(handler)):
+        with patch("turnstone.core.web_search.httpx2.post", _mock_httpx2_post(handler)):
             SearXNGClient("http://searxng:8080").search("q", category="it")
 
-        assert captured["params"]["categories"] == "it"
+        assert captured["params"]["categories"] == ["it"]
 
     def test_general_category_omits_categories(self):
         captured: dict = {}
 
         def handler(request: httpx2.Request) -> httpx2.Response:
-            captured["params"] = dict(request.url.params)
+            captured["params"] = parse_qs(request.content.decode())
             return httpx2.Response(200, json={"results": []})
 
-        with patch("turnstone.core.web_search.httpx2.get", _mock_httpx2_get(handler)):
+        with patch("turnstone.core.web_search.httpx2.post", _mock_httpx2_post(handler)):
             SearXNGClient("http://searxng:8080").search("q", category="general")
 
         assert "categories" not in captured["params"]
@@ -178,10 +196,10 @@ class TestSearXNGClient:
         captured: dict = {}
 
         def handler(request: httpx2.Request) -> httpx2.Response:
-            captured["params"] = dict(request.url.params)
+            captured["params"] = parse_qs(request.content.decode())
             return httpx2.Response(200, json={"results": []})
 
-        with patch("turnstone.core.web_search.httpx2.get", _mock_httpx2_get(handler)):
+        with patch("turnstone.core.web_search.httpx2.post", _mock_httpx2_post(handler)):
             SearXNGClient("http://searxng:8080", engines="").search("q")
 
         assert "engines" not in captured["params"]
@@ -193,7 +211,7 @@ class TestSearXNGClient:
             captured["url"] = str(request.url)
             return httpx2.Response(200, json={"results": []})
 
-        with patch("turnstone.core.web_search.httpx2.get", _mock_httpx2_get(handler)):
+        with patch("turnstone.core.web_search.httpx2.post", _mock_httpx2_post(handler)):
             SearXNGClient("http://searxng:8080/").search("q")
 
         assert captured["url"].startswith("http://searxng:8080/search")  # no // dupe
@@ -205,7 +223,7 @@ class TestSearXNGClient:
         def handler(request: httpx2.Request) -> httpx2.Response:
             return httpx2.Response(403, text="forbidden")
 
-        with patch("turnstone.core.web_search.httpx2.get", _mock_httpx2_get(handler)):
+        with patch("turnstone.core.web_search.httpx2.post", _mock_httpx2_post(handler)):
             client = SearXNGClient("http://searxng:8080")
             with pytest.raises(httpx2.HTTPStatusError):
                 client.search("q")
@@ -487,7 +505,7 @@ class TestWebSearchReranking:
         def handler(request: httpx2.Request) -> httpx2.Response:
             return httpx2.Response(200, json=_results("A", "B"))
 
-        with patch("turnstone.core.web_search.httpx2.get", _mock_httpx2_get(handler)):
+        with patch("turnstone.core.web_search.httpx2.post", _mock_httpx2_post(handler)):
             out = SearXNGClient("http://searxng:8080").search("q", reranker=lambda q, d: [1, 0])
 
         assert out.index("[B]") < out.index("[A]")  # reranker applied via search()

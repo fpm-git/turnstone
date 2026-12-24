@@ -63,6 +63,9 @@ name: turnstone
 networks:
   turnstone-net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   turnstone-data:
@@ -245,7 +248,16 @@ services:
   # local/vLLM models. Override the tag with SEARXNG_IMAGE_TAG in .env.
   # -------------------------------------------------------------------
   searxng:
-    image: searxng/searxng:${SEARXNG_IMAGE_TAG:-latest}
+    image: searxng/searxng:${SEARXNG_IMAGE_TAG:-2026.12.22-3d7dbb6a3}
+    environment:
+      FORCE_OWNERSHIP: "false"
+      GRANIAN_HOST: "0.0.0.0"
+      GRANIAN_PORT: "8080"
+      GRANIAN_WORKERS: "1"
+      GRANIAN_BLOCKING_THREADS: "8"
+      SEARXNG_LIMITER: "false"
+      SEARXNG_PUBLIC_INSTANCE: "false"
+      SEARXNG_IMAGE_PROXY: "false"
     # Published so a bare-metal node's web_search can reach it. SearxNG has NO
     # auth, so it is bound to 127.0.0.1 by default; setting TURNSTONE_HOST_IP
     # exposes it on that interface — an open search proxy on your LAN, which also
@@ -265,6 +277,12 @@ services:
       retries: 5
       start_period: 20s
     restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+          pids: 256
 
   # ===================================================================
   # Server fleet — node-1 … node-10

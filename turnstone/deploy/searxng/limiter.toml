@@ -1,0 +1,19 @@
+[botdetection]
+ipv4_prefix = 32
+ipv6_prefix = 48
+
+# SearxNG receives direct requests from containers on the isolated Docker
+# application network. Keep the limiter disabled; this range only makes
+# client-IP handling deterministic and removes startup/config warnings.
+trusted_proxies = [
+  "127.0.0.0/8",
+  "::1",
+  "172.28.0.0/24",
+]
+
+[botdetection.ip_limit]
+filter_link_local = false
+link_token = false
+
+[botdetection.ip_lists]
+pass_searxng_org = false
