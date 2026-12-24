@@ -292,8 +292,15 @@ class TestLowRules:
         assert "bash-read-only" in v.evidence[0]
 
     def test_bash_cat(self):
-        v = evaluate_heuristic("bash", {"command": "cat /tmp/file.txt"}, "bash")
+        # The read-only predicate is the strict /workspace-scoped validator
+        # (bash_readonly.is_safe_read_only_bash) — a path outside /workspace is
+        # not a verified read-only read.
+        v = evaluate_heuristic("bash", {"command": "cat /workspace/data/file.txt"}, "bash")
         _assert_verdict(v, risk_level="low", recommendation="approve")
+
+    def test_bash_cat_outside_workspace_not_read_only(self):
+        v = evaluate_heuristic("bash", {"command": "cat /tmp/file.txt"}, "bash")
+        assert v.risk_level != "low"
 
     def test_bash_grep(self):
         v = evaluate_heuristic("bash", {"command": "grep -r 'TODO' src/"}, "bash")

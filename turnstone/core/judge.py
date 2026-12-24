@@ -634,11 +634,6 @@ _MEDIUM_RULES: list[_HeuristicRule] = [
 
 # -- Low (confidence 0.85, approve) ----------------------------------------
 
-_READ_COMMANDS_RE = re.compile(
-    r"^\s*(?:ls|cat|head|tail|grep|find|echo|pwd|whoami|date|wc|file|stat|which|man)"
-    r"(?:\s|$|;|\|)",
-)
-
 _LOW_RULES: list[_HeuristicRule] = [
     _HeuristicRule(
         name="read-file",
@@ -789,24 +784,16 @@ def _get_arg_text(func_name: str, func_args: dict[str, object]) -> str:
 
 
 def _match_bash_read_only(command: str) -> bool:
-    """Return True if *command* consists only of read-only shell utilities.
+    """Return True if *command* is a strictly-verified read-only shell command.
 
-    Handles simple pipelines (``cmd | cmd``) and command chains
-    (``cmd && cmd``, ``cmd ; cmd``).  Each segment is checked individually.
-    Rejects commands containing subshells or backtick substitutions.
+    Delegates to the fail-closed strict-POSIX-subset validator in
+    ``turnstone.core.bash_readonly`` — the same predicate that decides the
+    ``bash:read_only`` approval label (``_prepare_bash``).  The heuristic and
+    the label therefore always agree.
     """
-    # Reject subshells and backtick substitutions — can hide arbitrary commands.
-    if "$(" in command or "`" in command:
-        return False
-    # Split on pipes, &&, ||, and semicolons.
-    segments = re.split(r"\|{1,2}|&&|;", command)
-    for segment in segments:
-        stripped = segment.strip()
-        if not stripped:
-            continue
-        if not _READ_COMMANDS_RE.match(stripped):
-            return False
-    return True
+    from turnstone.core.bash_readonly import is_safe_read_only_bash
+
+    return is_safe_read_only_bash(command)
 
 
 def _match_rule(

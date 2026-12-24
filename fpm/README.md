@@ -160,4 +160,39 @@ merge; these commits sit on top of it):
     (`auto: False`) - web_fetch is no longer in TASK_AUTO_TOOLS in this fork.
   - `turnstone/core/model_registry.py` `_probe_litellm_context_windows`:
     the `json.loads` guard also catches `RecursionError`
-    (`tests/test_json_decode_guards.py` AST test requires it).
+    (`tests/test_json_decode_guards.py` AST test requires it).- **Deterministic read-only bash label + sensitive-write label (2026-12-24)**
+  - `turnstone/core/bash_readonly.py` (new): a fail-closed strict-POSIX-subset
+    lexer (`tokenize_strict_posix`) plus a closed per-command flag/path
+    allowlist (`is_safe_read_only_bash`). It accepts only words, '...',
+    expansion-free "...", `|`/`&&`/`||`/`;` and a trailing `2>&1`/`2>/dev/null`,
+    and returns False on every other shell construct ($, backtick, subshell,
+    {, }, <, >, &, \, #, a leading ~, newline, unclosed quotes); paths must be
+    under `/workspace` or relative; `.git`, `.env`, `..`, /etc, /proc,
+    `*.pem`/`*.key`, kubeconfig/secret fragments are rejected; `kubectl` allows
+    only get/describe/logs/top/events/explain/api-resources/api-versions/version
+    (no secrets, no `-v`, no `-f`, no `--raw`, `--kubeconfig` only the four
+    mounted `/run/turnstone-kubeconfigs/*.yaml`, no `-o *-file`); git only
+    status/diff/log/show/rev-parse/branch/ls-files/remote/tag (no `-c`,
+    `--output`, `--ext-diff`); sed only `sed -n 'N[,M]p'`.
+  - `session.py::_prepare_bash` emits the synthetic approval label
+    `bash:read_only` when `is_safe_read_only_bash(command)` is True and no
+    critical/high heuristic (`judge._match_rule` over `_CRITICAL_RULES` +
+    `_HIGH_RULES`) matches; everything else (and every background command)
+    keeps the literal `bash` label. The lmg-labs01 tool policy
+    `allow-bash-read-only` (pattern `bash:read_only`, allow, priority 100)
+    auto-approves it; `ask-bash` is `bash*` so a disabled allow falls back to
+    the normal flow/unattended-watch protection.
+  - `judge.py::_match_bash_read_only` now delegates to
+    `is_safe_read_only_bash`, so the `bash-read-only` heuristic and the label
+    agree (`_READ_COMMANDS_RE` removed).
+  - `session.py::_prepare_write_file` / `_prepare_edit_file` emit
+    `write_file:sensitive` for a sensitive resolved path (the same
+    `_is_sensitive_path`); the allow-write-*/allow-edit-file policies no longer
+    match it and the lmg-labs01 `ask-write-sensitive` policy (priority 150)
+    keeps it behind the normal approval flow (closes the two-step
+    `write_file(.git/config)` -> `git diff` RCE).
+  - Tests: `tests/test_bash_readonly.py` (75 allow/deny cases incl. the
+    2025-2026 allowlist-bypass corpus), `tests/test_bash_readonly_wiring.py`
+    (`_prepare_bash` / `_prepare_write_file` / `_prepare_edit_file` labels),
+    `tests/test_judge_heuristic.py` (`test_bash_cat` now a /workspace path,
+    `test_bash_cat_outside_workspace_not_read_only`).

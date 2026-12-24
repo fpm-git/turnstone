@@ -69,6 +69,7 @@ from turnstone.core.background_shells import (
     drain_pipe_lines,
     spawn_group_leader,
 )
+from turnstone.core.bash_readonly import _is_sensitive_path, is_safe_read_only_bash
 from turnstone.core.compaction import (
     BoundMeasure,
     CompactionEngine,
@@ -20290,6 +20291,25 @@ class ChatSession:
         background = _is_truthy_flag(args.get("run_in_background")) or _is_truthy_flag(
             args.get("is_background")
         )
+
+        # Deterministic read-only classification: a strictly-verified read-only
+        # command gets the synthetic label ``bash:read_only``, which the admin
+        # tool policy ``allow-bash-read-only`` auto-approves without the judge
+        # (the predicate is turnstone/core/bash_readonly.py:is_safe_read_only_bash).
+        # Anything not strictly verified — or flagged by the critical/high
+        # pattern heuristics — keeps the literal ``bash`` label and the normal
+        # approval flow.  Background commands are never read-only.
+        if background:
+            approval_label = "bash"
+        else:
+            from turnstone.core.judge import _CRITICAL_RULES, _HIGH_RULES, _match_rule
+
+            is_ro = is_safe_read_only_bash(command) and not any(
+                _match_rule(rule, "bash", {"command": command}, "bash", command)
+                for rule in (*_CRITICAL_RULES, *_HIGH_RULES)
+            )
+            approval_label = "bash:read_only" if is_ro else "bash"
+
         if background:
             # Same approval gate as foreground — the command is what's
             # dangerous, not the detachment.  ``timeout`` is ignored: there
@@ -20317,7 +20337,7 @@ class ChatSession:
             ),
             "preview": preview,
             "needs_approval": True,
-            "approval_label": "bash",
+            "approval_label": approval_label,
             "execute": self._exec_bash,
             "command": command,
             "timeout": timeout,
@@ -20589,15 +20609,24 @@ class ChatSession:
         if is_symlink:
             header = f"\u2699 write_file ({verb}): {path} \u2192 {resolved} ({len(content)} chars)"
 
+        # Companion hardening: a write to a sensitive path (a .git dir hook or
+        # config, .env, credentials, a key/pem, /etc, /proc, ...) carries the
+        # synthetic label ``write_file:sensitive`` so the admin policy
+        # ``ask-write-sensitive`` keeps it behind the normal approval flow
+        # (the allow-write-* policies no longer match it).
+        if _is_sensitive_path(resolved):
+            approval_label = "write_file:sensitive"
+        else:
+            approval_label = (
+                "append_file" if is_append else ("overwrite_file" if is_overwrite else "write_file")
+            )
         return {
             "call_id": call_id,
             "func_name": "write_file",
             "header": header,
             "preview": "\n".join(preview_parts),
             "needs_approval": True,
-            "approval_label": "append_file"
-            if is_append
-            else ("overwrite_file" if is_overwrite else "write_file"),
+            "approval_label": approval_label,
             "execute": self._exec_write_file,
             "path": path,
             "resolved": resolved,
@@ -20822,7 +20851,11 @@ class ChatSession:
             "header": header,
             "preview": "\n".join(preview_parts),
             "needs_approval": True,
-            "approval_label": "edit_file",
+            # Same companion hardening as write_file: an edit of a sensitive
+            # path is kept behind the normal approval flow (ask-write-sensitive).
+            "approval_label": "write_file:sensitive"
+            if _is_sensitive_path(resolved)
+            else "edit_file",
             "execute": self._exec_edit_file,
             "path": path,
             "resolved": resolved,
