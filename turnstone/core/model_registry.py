@@ -2277,11 +2277,13 @@ def _extract_context_window(model_obj: Any, provider: str) -> int | None:
     and SGLang (``max_model_len``); OpenRouter, Together and Fireworks
     (``context_length``, OpenRouter also under ``top_provider``); Groq
     (``context_window``); Mistral (``max_context_length``); llama.cpp
-    (``meta.n_ctx_train``). Ollama, LM Studio, LiteLLM and DeepSeek put
-    nothing on the OpenAI path, and neither do the cloud-hosted paths —
-    Azure OpenAI deployments, Bedrock's and Vertex AI's OpenAI-compatible
-    endpoints, OCI Generative AI, Databricks serving — so those definitions
-    need an explicit window. Returns ``None`` when not available.
+    (``meta.n_ctx``, the context actually allocated per slot, falling back
+    to ``meta.n_ctx_train``, the window the model was trained for). Ollama,
+    LM Studio, LiteLLM and DeepSeek put nothing on the OpenAI path, and
+    neither do the cloud-hosted paths — Azure OpenAI deployments, Bedrock's
+    and Vertex AI's OpenAI-compatible endpoints, OCI Generative AI,
+    Databricks serving — so those definitions need an explicit window.
+    Returns ``None`` when not available.
     """
     if provider == "anthropic":
         from turnstone.core.providers._anthropic import AnthropicProvider
@@ -2298,15 +2300,121 @@ def _extract_context_window(model_obj: Any, provider: str) -> int | None:
             return found
     meta = model_data.get("meta")
     if isinstance(meta, dict):
-        found = _positive_int(meta.get("n_ctx_train"))
-        if found is not None:
-            return found
+        # ``n_ctx`` is the context the server actually allocated per slot,
+        # which is what a request can use; ``n_ctx_train`` is the window the
+        # model was trained for and may be far larger than the served one
+        # (a 128k model started with ``-c 8192``).
+        for key in ("n_ctx", "n_ctx_train"):
+            found = _positive_int(meta.get(key))
+            if found is not None:
+                return found
     top_provider = model_data.get("top_provider")
     if isinstance(top_provider, dict):
         found = _positive_int(top_provider.get("context_length"))
         if found is not None:
             return found
     return None
+
+
+# A gateway's model metadata is a convenience, never a requirement: the
+# response is read under a byte budget so a hostile or runaway gateway
+# cannot buffer the console process out of memory.
+_METADATA_MAX_BYTES = 1_000_000
+
+
+def _probe_gateway_context_windows(
+    base_url: str, api_key: str, *, timeout: float
+) -> dict[str, int]:
+    """Read per-model context windows from a gateway's model metadata.
+
+    LiteLLM serves ``/model/info`` next to its OpenAI-compatible API,
+    listing every configured model with its token limits. Models behind
+    the gateway often carry no context metadata on their ``/v1/models``
+    card, so this endpoint is the only place the window is reported.
+
+    The probe is optional in every sense: an inference-only credential
+    may be refused (403), the gateway may not implement the endpoint
+    (404), the path may be redirected or the body malformed. Each of those
+    means "the endpoint carries no metadata here" and returns ``{}`` — it
+    never raises, and it does not follow redirects (a gateway that
+    redirects this path is not describing its own models). Keys are the
+    model names the gateway reports; a value is used only when it is a
+    positive integer.
+    """
+    import httpx2
+
+    if not api_key:
+        return {}
+    url = f"{base_url.rstrip('/')}/model/info"
+    try:
+        with httpx2.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
+        ) as client:
+            response = client.get(url)
+            if response.status_code != 200:
+                return {}
+            response.read()
+            if len(response.content) > _METADATA_MAX_BYTES:
+                return {}
+            payload = response.json()
+    except (httpx2.HTTPError, ValueError, TypeError, RecursionError):
+        return {}
+
+    if not isinstance(payload, dict):
+        return {}
+    data = payload.get("data")
+    if not isinstance(data, list):
+        return {}
+
+    windows: dict[str, int] = {}
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("model_name") or "").strip()
+        if not name:
+            continue
+        for container in ("litellm_params", "model_info"):
+            section = item.get(container)
+            if not isinstance(section, dict):
+                continue
+            for key in ("max_input_tokens", "max_tokens"):
+                value = _positive_int(section.get(key))
+                if value is not None:
+                    windows[name] = value
+                    break
+            if name in windows:
+                break
+    return windows
+
+
+def _fill_gateway_context_windows(
+    result: dict[str, Any],
+    model_objs: Sequence[Any],
+    base_url: str,
+    api_key: str,
+    *,
+    timeout: float,
+) -> None:
+    """Populate ``result['context_windows']`` from cards + gateway metadata.
+
+    A window the endpoint reports on the model's own ``/v1/models`` card is
+    authoritative: it describes the model this endpoint is actually
+    serving. Gateway metadata describes the gateway's configuration, so it
+    is consulted only for models whose card carries no window.
+    """
+    windows: dict[str, int] = {}
+    for model_obj in model_objs:
+        model_id = str(getattr(model_obj, "id", "") or "").strip()
+        if not model_id:
+            continue
+        ctx = _extract_context_window(model_obj, "openai")
+        if ctx is not None:
+            windows[model_id] = ctx
+    for name, value in _probe_gateway_context_windows(base_url, api_key, timeout=timeout).items():
+        windows.setdefault(name, value)
+    result["context_windows"] = windows
 
 
 def detect_model(
@@ -2376,6 +2484,7 @@ def probe_model_endpoint(
     static_table: bool = True,
     timeout: float = 10.0,
     workspace_id: str = "",
+    probe_metadata: bool = False,
 ) -> dict[str, Any]:
     """Stateless probe of a model endpoint.
 
@@ -2389,6 +2498,13 @@ def probe_model_endpoint(
     window fall back to the commercial OpenAI table by model id; the
     Detect button shows that number to a human, the registry loader
     passes ``False`` so it is never applied to a local server unseen.
+
+    *probe_metadata*, when true, also reads the gateway's optional model
+    metadata endpoint (see :func:`_probe_gateway_context_windows`) and
+    returns every window it reports under ``context_windows``, keyed by
+    model id. A window the ``/v1/models`` card itself reports wins over
+    the metadata value for the same model. The probe is fail-soft, and
+    ``context_windows`` is present only when it was asked for.
     """
     from turnstone.core.providers import create_client
 
@@ -2400,6 +2516,8 @@ def probe_model_endpoint(
         "server_type": None,
         "error": None,
     }
+    if probe_metadata:
+        result["context_windows"] = {}
     client = None
     try:
         client = create_client(
@@ -2453,6 +2571,10 @@ def probe_model_endpoint(
             _detect_openai_compat(
                 result, inspect_obj, inspect_id, base_url, static_table=static_table
             )
+            if probe_metadata:
+                _fill_gateway_context_windows(
+                    result, models.data, base_url, api_key, timeout=timeout
+                )
     except Exception as exc:
         # SDKs can replace the TLS verdict with "Connection error." Only surface
         # the certificate verifier's diagnostic, never the raw transport chain.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import ssl
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -235,6 +236,199 @@ class TestProbeModelEndpoint:
             "openai", "https://api.openai.com/v1", "sk-test", target_model="gpt-5.4"
         )
         assert result["context_window"] == 1050000
+
+
+class TestServedContextWindow:
+    """llama.cpp reports both ``meta.n_ctx_train`` (the window the model was
+    trained for) and ``meta.n_ctx`` (the context actually allocated per
+    slot). The served window is the one a request can use, so it must win:
+    a model trained at 128k but launched with ``-c 8192`` can only accept
+    8192 tokens, and reporting 128k would size prompts the server rejects.
+    """
+
+    @patch("turnstone.core.providers.create_client")
+    def test_llama_cpp_served_context_preferred_over_training_context(
+        self, mock_cc: MagicMock
+    ) -> None:
+        m = _mock_model("qwen-32b", meta={"n_ctx": 8192, "n_ctx_train": 131072})
+        mock_cc.return_value = _mock_client(m)
+
+        result = probe_model_endpoint("openai", "http://localhost:8000/v1", "key")
+        assert result["context_window"] == 8192
+        assert result["server_type"] == "llama.cpp"
+
+    @patch("turnstone.core.providers.create_client")
+    def test_llama_cpp_training_context_used_when_no_served_value(self, mock_cc: MagicMock) -> None:
+        m = _mock_model("qwen-32b", meta={"n_ctx_train": 131072})
+        mock_cc.return_value = _mock_client(m)
+
+        result = probe_model_endpoint("openai", "http://localhost:8000/v1", "key")
+        assert result["context_window"] == 131072
+
+    @patch("turnstone.core.providers.create_client")
+    def test_vllm_max_model_len_still_preferred_over_llama_meta(self, mock_cc: MagicMock) -> None:
+        m = _mock_model(
+            "/models/test",
+            meta={"n_ctx": 8192, "n_ctx_train": 4096},
+            max_model_len=262144,
+        )
+        mock_cc.return_value = _mock_client(m)
+
+        result = probe_model_endpoint("openai", "http://localhost:8000/v1", "key")
+        assert result["context_window"] == 262144
+
+    @patch("turnstone.core.providers.create_client")
+    def test_gateway_context_length_still_preferred_over_llama_meta(
+        self, mock_cc: MagicMock
+    ) -> None:
+        m = _mock_model("qwen-32b", meta={"n_ctx_train": 4096})
+        m.model_dump.return_value["context_length"] = 32768
+        mock_cc.return_value = _mock_client(m)
+
+        result = probe_model_endpoint("openai", "http://localhost:8000/v1", "key")
+        assert result["context_window"] == 32768
+
+
+class TestModelOutputTokens:
+    """``max_output_tokens`` is a separate limit from the context window; a
+    card that carries only the output limit must not be read as a window."""
+
+    @patch("turnstone.core.providers.create_client")
+    def test_output_tokens_do_not_become_context_window(self, mock_cc: MagicMock) -> None:
+        m = _mock_model("model-x")
+        m.model_dump.return_value["max_output_tokens"] = 8192
+        mock_cc.return_value = _mock_client(m)
+
+        result = probe_model_endpoint(
+            "openai", "http://localhost:8000/v1", "key", static_table=False
+        )
+        assert result["context_window"] is None
+
+
+class TestEndpointMetadataProbe:
+    """Optional gateway metadata (LiteLLM-style ``/model/info``) fills in
+    per-model context windows the ``/v1/models`` cards do not carry.
+
+    The probe is off by default and always fail-soft: a gateway that does
+    not expose the endpoint (403/404/405), a transient error, or a malformed
+    body must leave the probe result exactly as the cards describe it.
+    """
+
+    def _loaded_payload(self) -> dict[str, Any]:
+        return {
+            "data": [
+                {
+                    "model_name": "qwen3-32b",
+                    "litellm_params": {"max_input_tokens": 32768},
+                },
+                {
+                    "model_name": "deepseek-r1",
+                    "model_info": {"max_input_tokens": 131072},
+                },
+            ]
+        }
+
+    def _patched_client(self, payload: dict[str, Any] | Exception) -> Any:
+        """Patch the metadata client: 200 with *payload* (or *payload* raised)."""
+        if isinstance(payload, Exception):
+            return patch("httpx2.Client.get", side_effect=payload)
+        response = MagicMock()
+        response.status_code = 200
+        response.content = json.dumps(payload).encode()
+        response.json.return_value = payload
+        return patch("httpx2.Client.get", return_value=response)
+
+    @patch("turnstone.core.providers.create_client")
+    def test_metadata_probe_off_by_default(self, mock_cc: MagicMock) -> None:
+        m = _mock_model("qwen3-32b")
+        mock_cc.return_value = _mock_client(m)
+
+        with self._patched_client(self._loaded_payload()) as mock_get:
+            result = probe_model_endpoint("openai", "http://gw:4000/v1", "key")
+
+        assert mock_get.call_count == 0
+        assert "context_windows" not in result
+
+    @patch("turnstone.core.providers.create_client")
+    def test_metadata_probe_fills_context_windows(self, mock_cc: MagicMock) -> None:
+        m = _mock_model("qwen3-32b")
+        mock_cc.return_value = _mock_client(m)
+
+        with self._patched_client(self._loaded_payload()):
+            result = probe_model_endpoint(
+                "openai",
+                "http://gw:4000/v1",
+                "key",
+                probe_metadata=True,
+            )
+
+        assert result["context_windows"] == {
+            "qwen3-32b": 32768,
+            "deepseek-r1": 131072,
+        }
+        # The per-model map carries the metadata; the single-model field
+        # still describes only what the inspected model's own card reports,
+        # so a gateway metadata row never silently becomes the window of a
+        # model the operator did not choose.
+        assert result["context_window"] is None
+
+    @patch("turnstone.core.providers.create_client")
+    def test_metadata_probe_404_is_not_an_error(self, mock_cc: MagicMock) -> None:
+        m = _mock_model("qwen3-32b")
+        mock_cc.return_value = _mock_client(m)
+
+        with patch(
+            "httpx2.Client.get",
+            side_effect=httpx2.HTTPStatusError(
+                "Not Found",
+                request=httpx2.Request("GET", "http://gw:4000/model/info"),
+                response=httpx2.Response(
+                    404, request=httpx2.Request("GET", "http://gw:4000/model/info")
+                ),
+            ),
+        ):
+            result = probe_model_endpoint("openai", "http://gw:4000/v1", "key", probe_metadata=True)
+
+        assert result["reachable"] is True
+        assert result["error"] is None
+        assert result["context_windows"] == {}
+
+    @patch("turnstone.core.providers.create_client")
+    def test_metadata_probe_transport_error_is_swallowed(self, mock_cc: MagicMock) -> None:
+        m = _mock_model("qwen3-32b")
+        mock_cc.return_value = _mock_client(m)
+
+        with patch("httpx2.Client.get", side_effect=httpx2.ConnectError("no route")):
+            result = probe_model_endpoint("openai", "http://gw:4000/v1", "key", probe_metadata=True)
+
+        assert result["reachable"] is True
+        assert result["error"] is None
+        assert result["context_windows"] == {}
+
+    @patch("turnstone.core.providers.create_client")
+    def test_metadata_probe_malformed_body_is_swallowed(self, mock_cc: MagicMock) -> None:
+        m = _mock_model("qwen3-32b")
+        mock_cc.return_value = _mock_client(m)
+
+        response = MagicMock()
+        response.status_code = 200
+        response.content = b"not json"
+        response.json.side_effect = json.JSONDecodeError("bad", "not json", 0)
+        with patch("httpx2.Client.get", return_value=response):
+            result = probe_model_endpoint("openai", "http://gw:4000/v1", "key", probe_metadata=True)
+
+        assert result["context_windows"] == {}
+
+    @patch("turnstone.core.providers.create_client")
+    def test_card_metadata_wins_over_gateway_metadata(self, mock_cc: MagicMock) -> None:
+        m = _mock_model("qwen3-32b", max_model_len=65536)
+        mock_cc.return_value = _mock_client(m)
+
+        with self._patched_client(self._loaded_payload()):
+            result = probe_model_endpoint("openai", "http://gw:4000/v1", "key", probe_metadata=True)
+
+        assert result["context_windows"]["qwen3-32b"] == 65536
+        assert result["context_windows"]["deepseek-r1"] == 131072
 
 
 # ---------------------------------------------------------------------------
