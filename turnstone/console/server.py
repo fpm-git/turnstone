@@ -8904,6 +8904,12 @@ async def admin_simulate_policy(request: Request) -> JSONResponse:
     verdicts = evaluate_loaded_tool_policies(storage, tool_names) if tool_names else {}
     if verdicts is None:
         return JSONResponse({"error": "tool policies could not be read"}, status_code=503)
+    # The rows behind these verdicts, read ONCE: the returned digest must
+    # describe the same snapshot the decisions were made against, so a
+    # concurrent policy change cannot make the response self-inconsistent.
+    from turnstone.core.policy import loaded_policy_rows
+
+    rows = loaded_policy_rows(storage)
 
     for item, label in zip(prepared, tool_names, strict=True):
         matched = matched_policy_info(storage, label)
@@ -8927,11 +8933,12 @@ async def admin_simulate_policy(request: Request) -> JSONResponse:
             }
         )
 
-    rows = storage.list_tool_policies()
     return JSONResponse(
         {
             "results": results,
-            "policy_bundle_sha256": policy_contract.policy_bundle_sha256(rows),
+            "policy_bundle_sha256": (
+                policy_contract.policy_bundle_sha256(rows) if rows is not None else None
+            ),
         }
     )
 

@@ -31,6 +31,7 @@ from turnstone.console.server import (
     admin_list_user_roles,
     admin_role_effective,
     admin_role_overrides,
+    admin_simulate_policy,
     admin_unassign_role,
     admin_update_org,
     admin_update_policy,
@@ -133,6 +134,7 @@ def client(storage):
                     # Policies
                     Route("/api/admin/policies", admin_list_policies),
                     Route("/api/admin/policies", admin_create_policy, methods=["POST"]),
+                    Route("/api/admin/policies/simulate", admin_simulate_policy, methods=["POST"]),
                     Route(
                         "/api/admin/policies/{policy_id}",
                         admin_update_policy,
@@ -1188,3 +1190,75 @@ class TestUserSelfDeletion:
         detail = deleted["detail"]
         detail = json.loads(detail) if isinstance(detail, str) else detail
         assert list(detail) == ["username"]
+
+
+class TestPoliciesSimulate:
+    """The deterministic oracle: evaluates calls against the LIVE policy set
+    without running them, so CI can verify the deployed {image + policies}
+    produce the intended verdict with no agent in the loop."""
+
+    def _seed(self, client):
+        client.post(
+            "/v1/api/admin/policies",
+            json=_policy_payload(
+                name="deny-gh", tool_pattern="bash:typed_tool", action="deny", priority=120
+            ),
+        )
+        client.post(
+            "/v1/api/admin/policies",
+            json=_policy_payload(name="ask-bash", tool_pattern="bash*", action="ask", priority=50),
+        )
+
+    def test_simulate_denies_a_typed_tool_call(self, client):
+        self._seed(client)
+        resp = client.post(
+            "/v1/api/admin/policies/simulate",
+            json={"calls": [{"command": "gh pr view 1"}]},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body["results"]) == 1
+        result = body["results"][0]
+        assert result["approval_label"] == "bash:typed_tool"
+        assert result["policy_action"] == "deny"
+        assert result["matched_policy"] == "deny-gh"
+        assert result["decision"] == "deny"
+        assert body["policy_bundle_sha256"].startswith("sha256:")
+
+    def test_simulate_marks_an_unmatched_label_as_ask(self, client):
+        # No policy rows at all: every label is unmatched and falls through to
+        # the human prompt.
+        resp = client.post(
+            "/v1/api/admin/policies/simulate",
+            json={"calls": [{"command": "git status --short"}]},
+        )
+        assert resp.status_code == 200
+        result = resp.json()["results"][0]
+        assert result["policy_action"] == "unmatched"
+        assert result["decision"] == "ask"
+
+    def test_simulate_rejects_an_empty_call_list(self, client):
+        resp = client.post("/v1/api/admin/policies/simulate", json={"calls": []})
+        assert resp.status_code == 400
+
+    def test_simulate_rejects_a_non_object_call(self, client):
+        resp = client.post("/v1/api/admin/policies/simulate", json={"calls": ["gh"]})
+        assert resp.status_code == 400
+
+    def test_simulate_returns_the_same_snapshot_for_digest_and_verdicts(self, client):
+        """The digest must describe the rows the verdicts used: one read."""
+        self._seed(client)
+        resp = client.post(
+            "/v1/api/admin/policies/simulate",
+            json={"calls": [{"command": "gh pr view 1"}, {"command": "git status"}]},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["policy_bundle_sha256"] is not None
+        by_label = {r["approval_label"]: r for r in body["results"]}
+        # `git status --short` is read-only, so it carries bash:read_only;
+        # `gh pr view 1` carries bash:typed_tool.
+        assert "bash:typed_tool" in by_label
+        assert by_label["bash:typed_tool"]["decision"] == "deny"
+        # bash:read_only matches the seeded bash* ask row (fnmatch on the label)
+        assert by_label["bash:read_only"]["policy_action"] == "ask"

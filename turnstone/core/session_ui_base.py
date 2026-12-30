@@ -204,8 +204,10 @@ def _matched_policy_info(
 
     Read-only: it re-runs the same priority-order match the evaluator used, so
     it can never change a decision — it only names the row that made it.
+    Returns None when the label is absent from ``verdicts`` (the evaluator
+    never saw it) so an unmatched label costs no extra policy-cache read.
     """
-    if storage is None or verdicts is None:
+    if storage is None or verdicts is None or policy_name not in verdicts:
         return None
     try:
         from turnstone.core.policy import matched_policy_info
@@ -2562,8 +2564,12 @@ class SessionUIBase:
         if pending:
             # ``None``: the policies could not be read.
             verdicts: dict[str, str | None] | None = {}
+            policy_rows: list[dict[str, Any]] | None = None
             try:
-                from turnstone.core.policy import evaluate_loaded_tool_policies
+                from turnstone.core.policy import (
+                    evaluate_loaded_tool_policies,
+                    loaded_policy_rows,
+                )
                 from turnstone.core.storage._registry import get_storage
 
                 storage = get_storage()
@@ -2572,8 +2578,23 @@ class SessionUIBase:
                     for it in pending
                     if it.get("func_name")
                 ]
-                if storage is not None and tool_names:
+                if storage is None:
+                    # No storage handle means no policy rows can be checked at
+                    # all.  That is the same failure as an unreadable table:
+                    # falling through to "unmatched" would let an automatic
+                    # approval (or a person) run a call an admin denied.
+                    verdicts = None
+                elif tool_names:
                     verdicts = evaluate_loaded_tool_policies(storage, tool_names)
+                    # The rows behind this verdict, for the decision record's
+                    # policy_bundle_sha256.  Best-effort: the evaluator's own
+                    # cache read is the authoritative one, and a failure here
+                    # must not turn a readable policy set into an unreadable
+                    # one (which would refuse every call).
+                    try:
+                        policy_rows = loaded_policy_rows(storage)
+                    except Exception:
+                        policy_rows = None
             except Exception:
                 log.warning("approve_tools.policy_evaluation_failed", exc_info=True)
                 verdicts = None
@@ -2591,6 +2612,15 @@ class SessionUIBase:
                     it["denial_msg"] = POLICIES_UNREADABLE_DENIAL
                     # Private (the wire projection is an allowlist): no person rejected it.
                     it["_refused_by"] = "policy"
+                    decision_audit.record_policy_decision(
+                        it,
+                        ws_id=self.ws_id,
+                        verdict=None,
+                        matched=None,
+                        initial_decision="deny",
+                        reason_code=decision_audit.REASON_POLICIES_UNREADABLE,
+                        policy_rows=policy_rows,
+                    )
                 return _refuse_by_policy("Tool policies could not be read")
             still_pending = []
             denied_names: list[str] = []
@@ -2608,6 +2638,7 @@ class SessionUIBase:
                         verdict=verdict,
                         matched=_matched_policy_info(verdicts, storage, policy_name),
                         initial_decision="deny",
+                        policy_rows=policy_rows,
                     )
                 elif verdict == "allow":
                     # Admin-defined ``allow`` rule fires the
@@ -2623,6 +2654,7 @@ class SessionUIBase:
                         verdict=verdict,
                         matched=_matched_policy_info(verdicts, storage, policy_name),
                         initial_decision="allow",
+                        policy_rows=policy_rows,
                     )
                 else:
                     if verdict == "ask":
@@ -2634,6 +2666,7 @@ class SessionUIBase:
                         verdict=verdict,
                         matched=_matched_policy_info(verdicts, storage, policy_name),
                         initial_decision="ask",
+                        policy_rows=policy_rows,
                     )
             if denied_names:
                 # A denied call never reaches a person as an approval question.
@@ -3812,6 +3845,7 @@ class SessionUIBase:
         reason: str,
         *,
         source_map: dict[str, str] | None = None,
+        policy_rows: list[dict[str, Any]] | None = None,
     ) -> None:
         """Mark each pending item as auto-approved with the given reason.
 
@@ -3840,7 +3874,9 @@ class SessionUIBase:
             # The policy branch already recorded this call with the matched
             # row; recording it again here would double the event.
             if it.get("_refused_by") != "policy" and it.get("auto_approve_reason") != "policy":
-                decision_audit.record_auto_approved(it, ws_id=self.ws_id, reason=reason)
+                decision_audit.record_auto_approved(
+                    it, ws_id=self.ws_id, reason=reason, policy_rows=policy_rows
+                )
 
     def _persist_auto_approved_heuristic_verdicts(
         self,

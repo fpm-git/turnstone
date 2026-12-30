@@ -175,3 +175,25 @@ def test_record_failure_never_breaks_the_gate() -> None:
             matched=None,
             initial_decision="deny",
         )
+
+
+def test_missing_storage_fails_closed_and_records() -> None:
+    """A missing storage handle is a policy-evaluation failure, not a pass:
+    falling through to "unmatched" would let an automatic approval run a call an
+    admin denied.  The refusal is recorded like any other denial."""
+    ui = WebUI(ws_id="ws-test")
+    items = [_item("c1", "bash", "bash:typed_tool")]
+
+    with (
+        _patch_storage(None),
+        patch.object(decision_audit, "log") as audit_log,
+    ):
+        approved, err = ui.approve_tools(items)
+
+    assert approved is False
+    assert "could not be read" in (err or "")
+    assert items[0]["denied"] is True
+    events = [c for c in audit_log.info.call_args_list if c.args[0] == "tool.decision"]
+    assert len(events) == 1
+    assert events[0].kwargs["reason_code"] == "policies_unreadable"
+    assert events[0].kwargs["final_decision"] == "deny"

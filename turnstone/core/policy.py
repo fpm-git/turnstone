@@ -153,3 +153,13 @@ def matched_policy_info(
                 "priority": policy.get("priority"),
             }
     return None
+
+
+def loaded_policy_rows(storage: StorageBackend, org_id: str = "") -> list[dict[str, Any]] | None:
+    """The active policy rows behind the cache, or None when unreadable.
+
+    For the decision record's ``policy_bundle_sha256``: the caller passes the
+    rows it already evaluated against, so the record names the exact policy set
+    without a second storage read.
+    """
+    return _cache.get(storage, org_id)

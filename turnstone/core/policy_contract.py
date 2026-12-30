@@ -59,22 +59,45 @@ def policy_bundle_sha256(rows: list[dict[str, Any]]) -> str:
     return "sha256:" + hashlib.sha256(_canonical(rows).encode("utf-8")).hexdigest()
 
 
+def _wins_for(rows: list[dict[str, Any]], label: str) -> dict[str, Any] | None:
+    """The row that actually decides ``label`` under priority order.
+
+    Presence is not enough: a higher-priority row can shadow a required one
+    (e.g. an ``ask-bash*`` at priority 60 would shadow ``bash:typed_tool`` at
+    120 only if it were higher, but a typo'd priority could do the reverse).
+    The contract must check the row that WINS, not merely one that exists.
+    """
+    import fnmatch
+
+    best: dict[str, Any] | None = None
+    best_priority: int | None = None
+    for r in rows:
+        if not r.get("enabled", True):
+            continue
+        if not fnmatch.fnmatch(label, r.get("tool_pattern", "")):
+            continue
+        priority = r.get("priority")
+        if best is None or (
+            isinstance(priority, int) and (best_priority is None or priority > best_priority)
+        ):
+            best = r
+            best_priority = priority if isinstance(priority, int) else best_priority
+    return best
+
+
 def required_invariants_ok(rows: list[dict[str, Any]]) -> tuple[bool, list[str]]:
-    """Check every required (pattern, action) pair is present and enabled.
+    """Check every required (pattern, action) pair WINS for its label.
 
     Returns ``(ok, missing)`` where ``missing`` names the unmet pairs as
-    ``"pattern:action"``.  An empty ``rows`` (policies unreadable) fails: the
-    contract is about what IS deployed, and nothing deployed is not ok.
+    ``"pattern:action"``.  A row that merely exists but is shadowed by a
+    higher-priority match does NOT satisfy the contract.  An empty ``rows``
+    (policies unreadable) fails: the contract is about what IS deployed, and
+    nothing deployed is not ok.
     """
     missing: list[str] = []
     for pattern, action in REQUIRED_POLICIES:
-        found = any(
-            r.get("tool_pattern") == pattern
-            and r.get("action") == action
-            and r.get("enabled", True)
-            for r in rows
-        )
-        if not found:
+        winner = _wins_for(rows, pattern)
+        if winner is None or winner.get("action") != action:
             missing.append(f"{pattern}:{action}")
     return (not missing), missing
 

@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests.conftest import resolve_when_pending
+from turnstone.core import decision_audit
 from turnstone.core.session_ui_base import SessionUIBase, _SmartApprovalConfig
 
 
@@ -2989,7 +2990,14 @@ def test_tool_pending_precedes_smart_approval_gate() -> None:
         captured.extend(e["type"] for e in _drain(lq))
         return []  # simulate the gate clearing the whole batch (no human, no wait)
 
-    with patch.object(ui, "_apply_smart_approvals", side_effect=_spy), _patch_get_storage(None):
+    # A storage stub, not None: a missing storage handle now fails closed
+    # (policies cannot be checked, so nothing runs), which would mask what this
+    # test is about - that the pending paint precedes the gate.
+    with (
+        patch.object(ui, "_apply_smart_approvals", side_effect=_spy),
+        _patch_get_storage(MagicMock()),
+        _patch_policies({}),
+    ):
         approved, _feedback = ui.approve_tools([_pending_item("c1")])
 
     assert approved is True
@@ -4206,6 +4214,10 @@ def test_cancel_after_smart_qualification_aborts_terminal_auto_commit() -> None:
     ui.smart_approvals_enabled = True
     ui.smart_approval_threshold = 0.95
     ui.smart_approval_wait_seconds = 1.0
+    # The decision record stamps the active policy-set digest, which reads the
+    # policy cache once per TTL window; clear it so this test's storage spy
+    # sees only the calls the gate itself makes.
+    decision_audit._bundle_cache = None
     listener = ui._register_listener()
     witness = _TestApprovalCancelWitness()
     judge_event = threading.Event()
@@ -4282,7 +4294,12 @@ def test_cancel_after_smart_qualification_aborts_terminal_auto_commit() -> None:
     assert ui._recent_auto_approvals == []
     assert ui._auto_approve_reasons == {}
     metric.assert_not_called()
-    assert storage.method_calls == []
+    # The decision record stamps the active policy-set digest, which is a
+    # read-only cache hit - not a gate mutation.  Only the policy-table read is
+    # allowed; any write would be a side effect Stop was supposed to prevent.
+    assert all(name == "list_tool_policies" for name, *_ in storage.method_calls), (
+        f"unexpected storage mutation: {storage.method_calls}"
+    )
 
 
 def test_cancel_after_manual_preparation_aborts_terminal_prompt_commit() -> None:
@@ -4296,6 +4313,9 @@ def test_cancel_after_manual_preparation_aborts_terminal_prompt_commit() -> None
     """
 
     ui = _ApprovalSurfaceProbeUI(ws_id="ws-1", user_id="u1")
+    # See test_cancel_after_smart_qualification: clear the digest cache so the
+    # storage spy sees only the gate's own calls.
+    decision_audit._bundle_cache = None
     listener = ui._register_listener()
     witness = _TestApprovalCancelWitness()
     policy_item = _pending_item("cancel-mixed-policy", func_name="safe_tool")
@@ -4369,7 +4389,11 @@ def test_cancel_after_manual_preparation_aborts_terminal_prompt_commit() -> None
     assert ui._recent_auto_approvals == []
     assert ui._auto_approve_reasons == {}
     metric.assert_not_called()
-    assert storage.method_calls == []
+    # See test_cancel_after_smart_qualification: the digest read is
+    # observability, not a gate mutation.
+    assert all(name in ("list_tool_policies",) for name, *_ in storage.method_calls), (
+        f"unexpected storage mutation: {storage.method_calls}"
+    )
 
 
 def test_aborted_cycle_rejects_targeted_approve_then_sweep_denies() -> None:

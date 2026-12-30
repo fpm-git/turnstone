@@ -103,3 +103,41 @@ def test_every_required_policy_is_a_real_pattern() -> None:
     """Guard against a typo in REQUIRED_POLICIES matching nothing."""
     ok, missing = required_invariants_ok(_BASE)
     assert ok, f"REQUIRED_POLICIES do not match the base set: {missing}"
+
+
+def test_shadowed_required_row_fails_the_contract() -> None:
+    """Presence is not enough: a higher-priority row that also matches the
+    label decides the call, so a required row that is shadowed does not
+    satisfy the contract."""
+    import copy
+
+    rows = copy.deepcopy(_BASE)
+    rows.append(
+        {
+            "name": "shadow",
+            "tool_pattern": "bash:typed_tool",
+            "action": "ask",
+            "priority": 200,  # higher than deny-bash-typed-tool's 120
+            "enabled": True,
+        }
+    )
+    ok, missing = required_invariants_ok(rows)
+    assert ok is False
+    assert "bash:typed_tool:deny" in missing
+
+
+def test_lower_priority_shadow_does_not_break_the_contract() -> None:
+    import copy
+
+    rows = copy.deepcopy(_BASE)
+    rows.append(
+        {
+            "name": "weak-shadow",
+            "tool_pattern": "bash:typed_tool",
+            "action": "ask",
+            "priority": 10,  # lower than the deny row's 120
+            "enabled": True,
+        }
+    )
+    ok, missing = required_invariants_ok(rows)
+    assert ok is True

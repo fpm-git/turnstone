@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import time
 from typing import Any
 
 from turnstone.core.log import get_logger
@@ -65,9 +67,14 @@ def _preview(item: dict[str, Any]) -> str:
     return redacted[:512]
 
 
-def _base(item: dict[str, Any], ws_id: str) -> dict[str, Any]:
+def _base(item: dict[str, Any], ws_id: str, policy_digest: str | None = None) -> dict[str, Any]:
+    import uuid
+
     return {
         "schema_version": SCHEMA_VERSION,
+        # Server-minted per call: the one id that ties the stdout record, any
+        # future durable row, and the console event together.
+        "decision_id": uuid.uuid4().hex,
         "ws_id": ws_id,
         "call_id": item.get("call_id", ""),
         "cycle_id": item.get("_cycle_id", ""),
@@ -75,7 +82,60 @@ def _base(item: dict[str, Any], ws_id: str) -> dict[str, Any]:
         "approval_label": item.get("approval_label", "") or item.get("func_name", ""),
         "arguments_sha256": _args_sha256(item),
         "command_preview_redacted": _preview(item),
+        "policy_bundle_sha256": (
+            policy_digest if policy_digest is not None else _policy_bundle_digest()
+        ),
     }
+
+
+def _digest_of(rows: list[dict[str, Any]] | None) -> str | None:
+    """Digest of an already-read policy row set (None when unavailable)."""
+    if not rows:
+        return None
+    try:
+        from turnstone.core import policy_contract
+
+        return policy_contract.policy_bundle_sha256(rows)
+    except Exception:
+        return None
+
+
+def _policy_bundle_digest() -> str | None:
+    """Digest of the active policy set, best-effort (None when unavailable).
+
+    Proves WHICH policy rows were in effect for this decision, so two pods (or
+    a pod and the git file) can be compared without an admin token.  Cached:
+    the policy cache already TTLs the rows, and a decision record must not add
+    a storage read per call.
+    """
+    global _bundle_cache
+    now = time.monotonic()
+    cached = _bundle_cache
+    if cached is not None and now - cached[0] < _BUNDLE_CACHE_TTL:
+        return cached[1]
+    digest: str | None = None
+    try:
+        from turnstone.core import policy_contract
+        from turnstone.core.policy import _cache
+        from turnstone.core.storage._registry import get_storage
+
+        storage = get_storage()
+        if storage is not None:
+            rows = _cache.get(storage, "")
+            if rows is not None:
+                digest = policy_contract.policy_bundle_sha256(rows)
+    except Exception:
+        digest = None
+    # Re-read under the lock: a concurrent writer may have populated it while
+    # this call was computing, and last-writer-wins would discard that value.
+    with _bundle_lock:
+        _bundle_cache = (now, digest)
+    return digest
+
+
+_BUNDLE_CACHE_TTL = 30.0
+_bundle_lock = threading.Lock()
+_bundle_cache: tuple[float, str | None] | None = None
 
 
 def record_policy_decision(
@@ -85,20 +145,28 @@ def record_policy_decision(
     verdict: str | None,
     matched: dict[str, Any] | None,
     initial_decision: str,
+    reason_code: str | None = None,
+    policy_rows: list[dict[str, Any]] | None = None,
 ) -> None:
     """Log the pre-execution decision for one call (allow / deny / ask).
 
     ``verdict`` is the raw policy outcome for this label (``allow``/``deny``/
     ``ask``/None-when-unmatched); ``matched`` names the winning policy row
     (``{"name": ..., "pattern": ..., "priority": ...}``) or None;
-    ``initial_decision`` is what the gate will do with it.  Called BEFORE any
-    execution, per the pre-execution recording invariant.
+    ``initial_decision`` is what the gate will do with it; ``reason_code``
+    overrides the derived reason (used for the policies-unreadable refusal).
+    Called BEFORE any execution, per the pre-execution recording invariant.
     """
+    event = "tool.decision"
     try:
-        rec = _base(item, ws_id)
+        rec = _base(item, ws_id, _digest_of(policy_rows))
+        derived = (
+            REASON_POLICY_DENIED
+            if initial_decision == "deny"
+            else (REASON_POLICY if matched or verdict is not None else "unmatched")
+        )
         rec.update(
             {
-                "event": "tool.decision",
                 "record_phase": "pre_execution",
                 "policy_action": verdict if verdict is not None else "unmatched",
                 "matched_policy_name": (matched or {}).get("name"),
@@ -111,12 +179,10 @@ def record_policy_decision(
                     else ("allow" if initial_decision == "allow" else "pending")
                 ),
                 "actor_type": "policy" if matched else ("none" if verdict is None else "policy"),
-                "reason_code": REASON_POLICY_DENIED
-                if initial_decision == "deny"
-                else (REASON_POLICY if matched or verdict is not None else "unmatched"),
+                "reason_code": reason_code or derived,
             }
         )
-        log.info("tool.decision", **rec)
+        log.info(event, **rec)
     except Exception:  # never let observability break the gate
         log.warning("decision_audit.record_failed", exc_info=True)
 
@@ -135,6 +201,7 @@ def record_human_resolution(
     ``decision`` is the persisted verdict string; ``resolver_principal_id`` is
     the server-verified identity of the caller (never client-typed).
     """
+    event = "tool.decision.resolved"
     try:
         rec = _base(item, ws_id)
         reason = {
@@ -144,7 +211,6 @@ def record_human_resolution(
         }.get(decision, decision)
         rec.update(
             {
-                "event": "tool.decision.resolved",
                 "record_phase": "human_resolved",
                 "final_decision": "allow" if decision == "approved" else "deny",
                 "actor_type": "human",
@@ -154,23 +220,29 @@ def record_human_resolution(
                 "wait_ms": wait_ms,
             }
         )
-        log.info("tool.decision.resolved", **rec)
+        log.info(event, **rec)
     except Exception:
         log.warning("decision_audit.record_failed", exc_info=True)
 
 
-def record_auto_approved(item: dict[str, Any], *, ws_id: str, reason: str) -> None:
+def record_auto_approved(
+    item: dict[str, Any],
+    *,
+    ws_id: str,
+    reason: str,
+    policy_rows: list[dict[str, Any]] | None = None,
+) -> None:
     """Log a call an automatic path approved (policy allow, grant, skill...).
 
     Complements the existing ``tool.auto_approved`` audit row: this is the
     stdout mirror so ``kubectl logs`` shows the whole decision, not just the
     bypasses that already had a DB row.
     """
+    event = "tool.decision"
     try:
-        rec = _base(item, ws_id)
+        rec = _base(item, ws_id, _digest_of(policy_rows))
         rec.update(
             {
-                "event": "tool.decision",
                 "record_phase": "pre_execution",
                 "initial_decision": "allow",
                 "final_decision": "allow",
@@ -178,6 +250,6 @@ def record_auto_approved(item: dict[str, Any], *, ws_id: str, reason: str) -> No
                 "reason_code": reason,
             }
         )
-        log.info("tool.decision", **rec)
+        log.info(event, **rec)
     except Exception:
         log.warning("decision_audit.record_failed", exc_info=True)

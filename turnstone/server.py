@@ -2311,8 +2311,33 @@ def _build_health_dict(app_state: Any) -> dict[str, Any]:
 
 
 async def health(request: Request) -> JSONResponse:
-    """GET /health — server health status."""
+    """GET /health — server health status.
+
+    Liveness/startup/readiness all probe this path, so it must never fail on a
+    policy-contract violation: a missing deny row would restart the pods and
+    take the workstreams down with them.  The contract is reported here for
+    observability and enforced by /ready instead.
+    """
     return JSONResponse(_build_health_dict(request.app.state))
+
+
+async def ready(request: Request) -> JSONResponse:
+    """GET /ready — readiness gate: serves traffic only when the policy contract holds.
+
+    Separated from /health on purpose.  /health is the startup, readiness AND
+    liveness probe target, so failing it on a missing policy row would restart
+    healthy pods.  /ready is the probe that may fail: a pod whose policy set
+    lost a required deny row stops receiving new work instead of silently
+    degrading denials into prompts.
+    """
+    data = _build_health_dict(request.app.state)
+    contract = data.get("policy_contract") or {}
+    if not contract.get("required_policies_ok", False):
+        return JSONResponse(
+            {"status": "not_ready", "policy_contract": contract},
+            status_code=503,
+        )
+    return JSONResponse({"status": "ready", "policy_contract": contract})
 
 
 async def metrics_endpoint(request: Request) -> Response:
@@ -6099,6 +6124,7 @@ def create_app(
                 ],
             ),
             Route("/health", health),
+            Route("/ready", ready),
             Route("/metrics", metrics_endpoint),
             Route("/openapi.json", _openapi_handler),
             Route("/docs", _docs_handler),
