@@ -14,26 +14,6 @@ class Token:
     is_op: bool = False
 
 
-# Absolute read roots (comma-separated, same env pattern as the kubeconfigs).
-# The default covers the pod's mounted git working dirs: /workspace (the
-# PVC) and /home/jonathon/git (the host-git bind mounts agents clone into).
-# Read-only access only: secret/kubeconfig/.git-internal deny checks still
-# apply underneath these roots.
-_DEFAULT_READ_ROOTS = ("/workspace", "/home/jonathon/git")
-
-
-def _read_roots() -> tuple[str, ...]:
-    raw = os.environ.get("TURNSTONE_RO_READ_ROOTS", "").strip()
-    if raw:
-        return tuple(p.rstrip("/") for p in raw.split(",") if p.strip())
-    return _DEFAULT_READ_ROOTS
-
-
-def _is_under_read_root(arg: str) -> bool:
-    """Absolute path is inside (or exactly at) one of the read roots."""
-    return any(arg == root or arg.startswith(root + "/") for root in _read_roots())
-
-
 # Configurable via env (comma-separated) so fork code stays cluster-portable.
 _DEFAULT_KUBECONFIGS = (
     "/run/turnstone-kubeconfigs/prod.yaml",
@@ -178,32 +158,30 @@ def _is_sensitive_path(arg: str) -> bool:
     return low.startswith(".env.") or "/.env" in low
 
 
-def _is_safe_read_dir(path: str) -> bool:
+def _is_safe_workspace_dir(path: str) -> bool:
     if not path or _is_sensitive_path(path):
         return False
     if any(c in path for c in ("*", "?", "[")):
         return False
-    return _is_under_read_root(path)
+    return path == "/workspace" or path.startswith("/workspace/")
 
 
 def _is_allowed_read_path(tok: Token) -> bool:
-    """Restrict filesystem path arguments to the read roots or relative paths.
+    """Restrict filesystem path arguments to /workspace or relative paths inside it.
 
-    Blocks absolute paths outside the read roots (preventing glob smuggling
-    such as /r*n/turnstone-s*/*), dot-segment globs (.g*t, .e*), .., .git,
-    and secrets.
+    Blocks absolute paths outside /workspace (preventing glob smuggling such as
+    /r*n/turnstone-s*/*), dot-segment globs (.g*t, .e*), .., .git, and secrets.
     """
     arg = tok.text
     if not arg or _is_sensitive_path(arg):
         return False
-    if arg.startswith("/") and not _is_under_read_root(arg):
+    if arg.startswith("/") and not (arg == "/workspace" or arg.startswith("/workspace/")):
         return False
     return not (
         tok.quoted == ""
         and any(c in arg for c in ("*", "?", "["))
         and (
-            not any(arg.startswith(root + "/") for root in _read_roots())
-            or any(seg.startswith(".") for seg in arg.split("/"))
+            not arg.startswith("/workspace/") or any(seg.startswith(".") for seg in arg.split("/"))
         )
     )
 
@@ -345,7 +323,7 @@ def _validate_git(args: list[Token]) -> bool:
         if flag == "--no-pager":
             i += 1
         elif flag == "-C":
-            if i + 1 >= len(args) or not _is_safe_read_dir(args[i + 1].text):
+            if i + 1 >= len(args) or not _is_safe_workspace_dir(args[i + 1].text):
                 return False
             i += 2
         else:
@@ -490,44 +468,6 @@ def _validate_git(args: list[Token]) -> bool:
         )
     if subcmd == "remote":
         return [t.text for t in rest] in ([], ["-v"], ["--verbose"])
-    if subcmd == "ls-remote":
-        # Read-only refs/URL probe. Closed flag set: no --upload-pack (git
-        # runs the command it names), no -o/--server-option, no --exec, no
-        # -p/--porcelain surprises. Refspec arguments stay path-checked.
-        ok_bool = {
-            "--heads",
-            "--tags",
-            "--get-url",
-            "--refs",
-            "--quiet",
-            "--symref",
-            "--no-cache",
-        }
-        seen_get_url = False
-        j = 0
-        arg_count = 0
-        while j < len(rest):
-            a = rest[j].text
-            if a.startswith("-") and a != "-":
-                if a in ok_bool:
-                    if a == "--get-url":
-                        seen_get_url = True
-                    j += 1
-                    continue
-                if "=" in a:
-                    fl, _val = a.split("=", 1)
-                    if fl not in ok_bool:
-                        return False
-                    j += 1
-                    continue
-                # Blocks -o/--server-option, --upload-pack, -p/--porcelain=1...
-                return False
-            if not _is_allowed_read_path(rest[j]):
-                return False
-            arg_count += 1
-            j += 1
-        # --get-url prints the configured URL: exactly one repository argument
-        return not (seen_get_url and arg_count != 1)
     if subcmd == "tag":
         return [t.text for t in rest] in ([], ["-l"], ["--list"])
     return False
@@ -850,8 +790,11 @@ def _validate_segment(seg: list[Token]) -> bool:
         return False
 
     name, args = cmd_tok.text, seg[1:]
+    if name in _TYPED_TOOL_COMMANDS:
+        # Never read-only: the typed MCP tool is the path (see the table above).
+        return False
     if name == "cd":
-        return len(args) == 1 and _is_safe_read_dir(args[0].text)
+        return len(args) == 1 and _is_safe_workspace_dir(args[0].text)
     if name in ("pwd", "whoami", "true"):
         return len(args) == 0
     if name == "date":
@@ -883,22 +826,100 @@ def _validate_segment(seg: list[Token]) -> bool:
     return False
 
 
-def is_safe_read_only_bash(command: str) -> bool:
-    """Return True iff `command` stays strictly within the allowlisted read-only POSIX subset."""
+def _split_segments(command: str) -> list[list[Token]] | None:
+    """Tokenize and split into segments, or None when the command is not parseable."""
     tokens = tokenize_strict_posix(command)
     if not tokens:
-        return False
+        return None
     segments: list[list[Token]] = []
     cur: list[Token] = []
     for tok in tokens:
         if tok.is_op:
             if not cur:
-                return False
+                return None
             segments.append(cur)
             cur = []
         else:
             cur.append(tok)
     if not cur or len(segments) + 1 > _MAX_SEGMENTS:
-        return False
+        return None
     segments.append(cur)
+    return segments
+
+
+def is_safe_read_only_bash(command: str) -> bool:
+    """Return True iff `command` stays strictly within the allowlisted read-only POSIX subset."""
+    segments = _split_segments(command)
+    if segments is None:
+        return False
     return all(_validate_segment(seg) for seg in segments)
+
+
+# ---------------------------------------------------------------------------
+# Typed-tool precedence
+#
+# Some operations have a first-class MCP tool in this deployment, and the bash
+# form of the same operation is deliberately NOT allowed (see the
+# prom-query/loki-query note in _validate_segment).  Those commands get their
+# own label so the admin tool policy can say "use the MCP tool" instead of
+# letting them fall into the generic ``ask-bash`` card, where the reason for
+# the prompt is invisible.  Only names the deployment actually ships are
+# listed: kubectl stays here on purpose because lmg-labs01 has no authenticated
+# API endpoint, so the read-only kubectl verbs (allowlisted above) are the only
+# way to reach the cluster.
+# ---------------------------------------------------------------------------
+
+_TYPED_TOOL_COMMANDS: dict[str, str] = {
+    # the typed github MCP (mcp__github__*) is the only GitHub path; the
+    # image's gh/git token wrappers were removed in fork 442d9f72
+    "gh": "mcp__github__*",
+    "hub": "mcp__github__*",
+    # the image ships these wrappers, but the audited loki/prometheus MCP
+    # tools are the supported path (mcp__loki__loki_*, mcp__prometheus-*__*)
+    "prom-query": "mcp__prometheus-*__query_range",
+    "loki-query": "mcp__loki__loki_query_range",
+}
+
+
+def _first_words_of_segments(command: str) -> list[str]:
+    """Leading words of each segment, skipping inline ``VAR=value`` assignments.
+
+    The deny row must fire even when the lexer refuses the command (an
+    unsupported construct, an over-long command): a refused command is not
+    read-only either way, so what matters is only which program the agent
+    reached for.  Deliberately lexical and permissive — a miss here only means
+    the generic ``bash`` card, never an auto-approval.
+    """
+    words: list[str] = []
+    for line in re.split(r"[\n\r]|&&|\|\||[|;]", command):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        for index, word in enumerate(stripped.split()):
+            if _ENV_ASSIGN_RE.fullmatch(word):
+                continue
+            # only leading words count: a quoted argument ("gh pr view") is
+            # data, not a program the agent is invoking
+            if index > 0 and (word.startswith(('"', "'")) or word.endswith(('"', "'"))):
+                break
+            words.append(word.strip("'\"$((").strip(")'\""))  # noqa: B005 - a set of decoration chars
+            if len(words) >= 4:
+                break
+    return words
+
+
+_ENV_ASSIGN_RE = re.compile(r"""['"]?[A-Za-z_][A-Za-z0-9_]*=['"]?\S*""")
+
+
+def bash_typed_tool_command(command: str) -> str | None:
+    """Return the MCP tool a bash command should have used, else None.
+
+    Independent of read-only verification: a command can be harmless and still
+    be routed to its typed tool.  Lexical on purpose, so an unparsable command
+    that plainly names ``gh`` still gets the label (and the deny row).
+    """
+    for head in _first_words_of_segments(command):
+        tool = _TYPED_TOOL_COMMANDS.get(head)
+        if tool is not None:
+            return tool
+    return None

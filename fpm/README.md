@@ -177,22 +177,29 @@ merge; these commits sit on top of it):
     match it and the lmg-labs01 `ask-write-sensitive` policy (priority 150)
     keeps it behind the normal approval flow (closes the two-step
     `write_file(.git/config)` -> `git diff` RCE).
-  - Tests: `tests/test_bash_readonly.py` (allow/deny cases incl. the
+  - Tests: `tests/test_bash_readonly.py` (75 allow/deny cases incl. the
     2025-2026 allowlist-bypass corpus), `tests/test_bash_readonly_wiring.py`
     (`_prepare_bash` / `_prepare_write_file` / `_prepare_edit_file` labels),
     `tests/test_judge_heuristic.py` (`test_bash_cat` now a /workspace path,
     `test_bash_cat_outside_workspace_not_read_only`).
-- **Read roots + read-only `git ls-remote` (2026-12-29)**
-  - `bash_readonly.py`: the absolute-read-path allowlist is a configurable
-    list of read roots (`TURNSTONE_RO_READ_ROOTS`, default
-    `/workspace,/home/jonathon/git`) instead of hardcoded `/workspace` —
-    agents clone into the `/home/jonathon/git` bind mounts, and a read-only
-    `ls`/`cat`/`git diff` there cannot trigger git hooks or write anything.
-    The secret/kubeconfig/`.git`-internal/glob-smuggling deny checks still
-    apply underneath the roots; dotfiles and paths outside them stay denied.
-  - `git ls-remote` joins the read-only git subcommands with a closed flag
-    set (`--heads`, `--tags`, `--get-url`, `--symref`, `--refs`,
-    `--quiet`, `--no-cache`; no `--upload-pack` — git runs the command it
-    names — no `-o`/`--server-option`, no `--exec`). Refspec arguments stay
-    path-checked, so `git ls-remote origin refs/heads/main` auto-approves
-    while the Flatt `--upload-pack="cmd"` bypass is refused.
+- **Typed-tool precedence label (2026-12-29)**
+  - `bash_readonly.py` gains `_TYPED_TOOL_COMMANDS` + `bash_typed_tool_command`:
+    a bash command whose operation has a first-class MCP tool in the deployment
+    is named for that tool instead of falling into the generic `bash` card.
+    Covers `gh`/`hub` (the typed `github` MCP is the only GitHub path after the
+    token wrappers were removed in `442d9f72`) and the image's
+    `prom-query`/`loki-query` wrappers (already refused by
+    `_validate_segment`; the audited `mcp__loki__*` / `mcp__prometheus-*__*`
+    tools are the supported path). `kubectl` is deliberately NOT listed:
+    lmg-labs01 has no authenticated API endpoint, so the read-only kubectl
+    verbs are the only way to reach the cluster.
+  - `session.py::_prepare_bash` emits `bash:typed_tool` for those commands
+    (after the read-only check, and never for a background command), so the
+    lmg-labs01 `deny-bash-typed-tool` policy (priority 120) is terminal and
+    says why instead of raising an unexplained approval card. Detection is
+    lexical over the leading words of each `&&`/`||`/`|`/`;` segment, skipping
+    inline `VAR=` assignments and ignoring quoted arguments, so an unparsable
+    command that plainly names `gh` is still caught. A miss only means the
+    generic card - it can never cause an auto-approval.
+  - Tests: `tests/test_bash_typed_tool.py` (26 cases: detection, near-miss
+    names, quoted arguments, label emission, background).

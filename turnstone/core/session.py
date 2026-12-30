@@ -69,7 +69,11 @@ from turnstone.core.background_shells import (
     drain_pipe_lines,
     spawn_group_leader,
 )
-from turnstone.core.bash_readonly import _is_sensitive_path, is_safe_read_only_bash
+from turnstone.core.bash_readonly import (
+    _is_sensitive_path,
+    bash_typed_tool_command,
+    is_safe_read_only_bash,
+)
 from turnstone.core.compaction import (
     BoundMeasure,
     CompactionEngine,
@@ -20612,6 +20616,10 @@ class ChatSession:
         # command gets the synthetic label ``bash:read_only``, which the admin
         # tool policy ``allow-bash-read-only`` auto-approves without the judge
         # (the predicate is turnstone/core/bash_readonly.py:is_safe_read_only_bash).
+        # A command whose operation has a typed MCP tool in this deployment gets
+        # ``bash:typed_tool`` instead, so ``deny-bash-typed-tool`` can answer
+        # "use the MCP tool" rather than showing an unexplained approval card
+        # (turnstone/core/bash_readonly.py:bash_typed_tool_command).
         # Anything not strictly verified — or flagged by the critical/high
         # pattern heuristics — keeps the literal ``bash`` label and the normal
         # approval flow.  Background commands are never read-only.
@@ -20624,7 +20632,12 @@ class ChatSession:
                 _match_rule(rule, "bash", {"command": command}, "bash", command)
                 for rule in (*_CRITICAL_RULES, *_HIGH_RULES)
             )
-            approval_label = "bash:read_only" if is_ro else "bash"
+            if is_ro:
+                approval_label = "bash:read_only"
+            elif bash_typed_tool_command(command) is not None:
+                approval_label = "bash:typed_tool"
+            else:
+                approval_label = "bash"
 
         if background:
             # Same approval gate as foreground — the command is what's
