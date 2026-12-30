@@ -66,9 +66,7 @@ def test_denied_call_is_refused_and_not_asked_about() -> None:
 
     storage = MagicMock()
     try:
-        with _patch_storage(storage), _patch_policies(
-            {"bash:typed_tool": "deny", "bash": "ask"}
-        ):
+        with _patch_storage(storage), _patch_policies({"bash:typed_tool": "deny", "bash": "ask"}):
             approved, _err = ui.approve_tools(items)
     finally:
         timer.cancel()
