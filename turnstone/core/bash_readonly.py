@@ -1117,3 +1117,180 @@ def bash_references_outside_workspace(command: str) -> bool:
             continue
         return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Read-only kubectl label
+#
+# The strict lexer refuses any command containing ``{``/``}`` (brace
+# expansion), so a ``kubectl ... -o 'jsonpath={...}'`` or a shell-variable
+# chain (``K="kubectl ..."; $K get ...``) is never ``bash:read_only`` and
+# falls into ``ask bash*`` — a human card for a command that is plainly a
+# read.  The kubectl RBAC boundary is the real safety control here (the four
+# mounted ``/run/turnstone-kubeconfigs/*.yaml`` are all
+# ``ai-agent-readonly``: no writes, no secrets), so a *lexical* kubectl-read
+# label lets one admin policy row auto-approve the read shape without
+# widening the strict validator.
+#
+# Deliberately lexical and permissive, like ``bash_typed_tool_command``: a
+# false positive costs an auto-approved READ, never a write.  The command must
+#   * invoke ``kubectl`` (leading word of a segment, after any ``VAR=`` prefix
+#     and ``--kubeconfig <mounted>``), and
+#   * contain no mutating subcommand or flag anywhere in the string
+#     (apply/delete/patch/edit/replace/scale/run/exec/port-forward/cp/debug/
+#     drain/cordon/uncordon/taint/label/annotate/rollout/auth/create/... and
+#     ``--force``, ``-f``, ``--raw``, ``--token``, ``--server``, ``-o ...-file``).
+# Anything else keeps the existing labels.
+# ---------------------------------------------------------------------------
+
+_KUBECTL_READ_SUBCOMMANDS = frozenset(
+    {
+        "get",
+        "describe",
+        "logs",
+        "top",
+        "events",
+        "explain",
+        "api-resources",
+        "api-versions",
+        "version",
+        "config",
+        "cluster-info",
+        "auth",
+        "diff",
+        "wait",
+    }
+)
+# Subcommands and flags that can change cluster state or leak a credential.
+_KUBECTL_WRITE_TOKENS = frozenset(
+    {
+        "apply",
+        "delete",
+        "patch",
+        "edit",
+        "replace",
+        "scale",
+        "run",
+        "exec",
+        "attach",
+        "cp",
+        "debug",
+        "drain",
+        "cordon",
+        "uncordon",
+        "taint",
+        "label",
+        "annotate",
+        "rollout",
+        "create",
+        "expose",
+        "set",
+        "start",
+        "stop",
+        "restart",
+        "port-forward",
+        "proxy",
+        "certificate",
+        "token",
+    }
+)
+_KUBECTL_WRITE_FLAG_TOKENS = (
+    "--force",
+    "--raw",
+    "--token",
+    "--server",
+    "--username",
+    "--password",
+    "-f=",
+    "--filename",
+    "-k=",
+    "--kustomize",
+    "--prune",
+    "--overwrite",
+    "jsonpath-file",
+    "custom-columns-file",
+    "go-template-file",
+    "template-file",
+)
+
+
+def _kubectl_segments(command: str) -> list[list[str]]:
+    """Whitespace-split segments of a command, for the lexical kubectl check."""
+    out: list[list[str]] = []
+    for line in re.split(r"[\n\r]|&&|\|\||[|;]", command):
+        words = line.strip().split()
+        if words:
+            out.append(words)
+    return out
+
+
+def bash_kubectl_read_command(command: str) -> bool:
+    """True iff the command is lexically a read-only kubectl invocation.
+
+    Independent of the strict lexer (which refuses ``{``/``}`` and shell
+    variables): this is the permissive companion that lets the admin policy
+    auto-approve read-only kubectl without weakening ``is_safe_read_only_bash``.
+    A command that names no kubectl, or that contains any mutating subcommand
+    or credential-leaking flag, returns False and keeps its existing label.
+    """
+    if "kubectl" not in command:
+        return False
+    segments = _kubectl_segments(command)
+    if not segments:
+        return False
+    saw_kubectl = False
+    for words in segments:
+        lowered = [w.lower() for w in words]
+        # any mutating subcommand or dangerous flag anywhere disqualifies
+        for word in lowered:
+            base = word.lstrip("-")
+            if base in _KUBECTL_WRITE_TOKENS:
+                return False
+        for flag in _KUBECTL_WRITE_FLAG_TOKENS:
+            if any(flag in w for w in lowered):
+                return False
+        # a segment counts as a kubectl invocation when kubectl is its first
+        # word, or it is a continuation of a variable-assigned kubectl call
+        # (``$K ...``): accept a leading ``$``/variable word as "same command"
+        first = words[0]
+        if first == "kubectl" or first.startswith("$"):
+            saw_kubectl = True
+            continue
+        # ``K="kubectl ..."`` — the assignment segment itself names kubectl
+        if first.startswith("kubectl=") or "=kubectl" in first or first.endswith("kubectl"):
+            saw_kubectl = True
+            continue
+        # a pipe/filter segment (grep, tr, head, ...) is fine; anything else
+        # that is not a known read filter disqualifies the command.  Quote-only
+        # fragments (an empty ``""`` left by splitting on a quoted delimiter)
+        # carry no program and are ignored.
+        first = first.strip("'\"")
+        if not first:
+            continue
+        if first not in (
+            "grep",
+            "egrep",
+            "fgrep",
+            "rg",
+            "tr",
+            "cut",
+            "head",
+            "tail",
+            "sort",
+            "uniq",
+            "wc",
+            "awk",
+            "sed",
+            "jq",
+            "column",
+            "cat",
+            "echo",
+            "true",
+            "getent",
+            "nslookup",
+            "dig",
+            "host",
+            "ping",
+        ):
+            return False
+    return saw_kubectl

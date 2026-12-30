@@ -15,6 +15,7 @@ import pytest
 from tests._session_helpers import make_session
 from turnstone.core.bash_readonly import (
     bash_git_write_command,
+    bash_kubectl_read_command,
     bash_references_outside_workspace,
     is_safe_read_only_bash,
 )
@@ -162,5 +163,79 @@ def test_prepare_bash_background_git_write_is_not_labelled():
             "c1", {"command": "git push origin turnstone/x", "run_in_background": True}
         )
         assert p["approval_label"] == "bash"
+    finally:
+        s.close()
+
+
+# --- bash:kubectl_read -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "kubectl get pods -A --no-headers",
+        "kubectl --kubeconfig /run/turnstone-kubeconfigs/prod.yaml -n prod describe pod web-0",
+        "kubectl --kubeconfig /run/turnstone-kubeconfigs/prod-van3.yaml -n sftpgo logs deploy/sftpgo --tail=50",
+        "kubectl config current-context",
+        # the strict lexer refuses braces and shell variables; these are the
+        # forms that used to raise a card for a plain read
+        'K="kubectl --kubeconfig /run/turnstone-kubeconfigs/prod.yaml"; $K -n prod get pods',
+        "kubectl -n traefik get ds prod-van3-traefik -o 'jsonpath={.spec.template.spec.containers[0].args}'",
+        "kubectl get x -o 'jsonpath={.items[*].metadata.name}'",
+        "kubectl get x | tr ',' '\\n' | grep -i log",
+        'kubectl get x | "" | grep y',
+    ],
+)
+def test_detects_kubectl_read(cmd: str) -> None:
+    assert bash_kubectl_read_command(cmd) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "kubectl delete pod web-0",
+        "kubectl exec -it web-0 -- sh",
+        "kubectl apply -f x.yaml",
+        "kubectl rollout restart deploy/x",
+        "kubectl scale deploy/x --replicas=2",
+        "kubectl port-forward svc/x 8080:80",
+        "kubectl get --raw /api/v1/nodes",
+        "kubectl get --token=abc nodes",
+        "kubectl patch deploy/x -p '{}'",
+        'K="kubectl --kubeconfig /run/turnstone-kubeconfigs/prod.yaml"; $K delete pod web-0',
+        # not kubectl at all
+        "ls /workspace",
+        "python3 -c print(1)",
+        "gh pr view 1",
+        "git status --short",
+    ],
+)
+def test_rejects_kubectl_writes_and_non_kubectl(cmd: str) -> None:
+    assert bash_kubectl_read_command(cmd) is False
+
+
+def test_prepare_bash_emits_kubectl_read_label():
+    s = _session()
+    try:
+        # a shell-variable chain: the strict lexer refuses ``$``, so this is
+        # the case that used to raise a card for a plain read. (A quoted
+        # ``jsonpath={...}`` is already accepted by the strict validator and
+        # keeps the stronger ``bash:read_only`` label.)
+        p = s._prepare_bash(
+            "c1",
+            {
+                "command": 'K="kubectl --kubeconfig /run/turnstone-kubeconfigs/prod.yaml"; $K -n prod get pods'
+            },
+        )
+        assert p["approval_label"] == "bash:kubectl_read"
+    finally:
+        s.close()
+
+
+def test_prepare_bash_strict_read_only_still_wins_over_kubectl_read():
+    s = _session()
+    try:
+        p = s._prepare_bash("c1", {"command": "kubectl get nodes --no-headers"})
+        assert p["approval_label"] == "bash:read_only"
     finally:
         s.close()

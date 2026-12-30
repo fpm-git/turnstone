@@ -48,6 +48,13 @@ _BASE = [
         "enabled": True,
     },
     {
+        "name": "allow-bash-kubectl-read",
+        "tool_pattern": "bash:kubectl_read",
+        "action": "allow",
+        "priority": 105,
+        "enabled": True,
+    },
+    {
         "name": "ask-write-sensitive",
         "tool_pattern": "write_file:sensitive",
         "action": "ask",

@@ -37,6 +37,9 @@ REQUIRED_POLICIES: tuple[tuple[str, str], ...] = (
     ("bash:git_write", "allow"),
     # an absolute path outside the pod's storage is refused, not asked
     ("bash:outside_workspace", "deny"),
+    # read-only kubectl (jsonpath/variable-chain forms the strict lexer
+    # refuses) auto-approves; the mounted kubeconfigs are ai-agent-readonly
+    ("bash:kubectl_read", "allow"),
     # sensitive writes ask
     ("write_file:sensitive", "ask"),
 )
