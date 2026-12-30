@@ -2294,6 +2294,19 @@ def _build_health_dict(app_state: Any) -> dict[str, Any]:
     tls_state = getattr(app_state, "tls_state", None)
     if tls_state:
         data["tls"] = tls_state
+    # The tool-policy contract: digest + required-row check, so a missing deny
+    # row (which degrades to "ask", not "deny") is visible without an admin
+    # token.  Read-only; never changes a decision.
+    try:
+        from turnstone.core import policy_contract
+        from turnstone.core.policy import _cache
+        from turnstone.core.storage._registry import get_storage
+
+        storage = get_storage()
+        rows = _cache.get(storage, "") if storage is not None else None
+        data["policy_contract"] = policy_contract.contract_status(rows)
+    except Exception:
+        data["policy_contract"] = {"required_policies_ok": False, "error": "unreadable"}
     return data
 
 
