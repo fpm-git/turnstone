@@ -1659,6 +1659,25 @@ class TestConsoleHTTPEndpoints:
         assert data["service"] == "turnstone-console"
         assert data["nodes"] == 3
 
+    def test_ready_endpoint_ready(self, client, mock_collector):
+        status, data = self._get(client, "/ready")
+        assert status == 200
+        assert data["status"] == "ready"
+
+    def test_ready_endpoint_drift_is_not_ready(self, client, mock_collector):
+        # The kube readiness probe targets /ready; a 404 or 401 there wedges
+        # every pod (2026-12-30). Drift (mixed node versions mid-rollout) is
+        # the one condition that may hold the console out of the Service.
+        mock_collector.get_overview.return_value = {
+            "nodes": 3,
+            "workstreams": 0,
+            "version_drift": True,
+            "versions": ["a", "b"],
+        }
+        resp = client.get("/ready")
+        assert resp.status_code == 503
+        assert resp.json()["reason"] == "node_version_drift"
+
     def test_index_html(self, client):
         status, body, ct = self._get_raw(client, "/")
         assert status == 200

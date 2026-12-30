@@ -1531,6 +1531,28 @@ async def health(request: Request) -> JSONResponse:
     )
 
 
+async def ready(request: Request) -> JSONResponse:
+    """GET /ready — readiness gate for the kube probe.
+
+    The console holds no tool policies (the contract lives on the servers),
+    so readiness is: collector up, and no node-version drift — during a
+    rolling image update the old console must not serve while nodes run a
+    different build (drift means >1 distinct node version, collector.py).
+    """
+    collector: ClusterCollector = request.app.state.collector
+    overview = collector.get_overview()
+    if overview.get("version_drift", False):
+        return JSONResponse(
+            {
+                "status": "not_ready",
+                "reason": "node_version_drift",
+                "versions": overview.get("versions", []),
+            },
+            status_code=503,
+        )
+    return JSONResponse({"status": "ready", "service": "turnstone-console"})
+
+
 async def console_metrics_endpoint(request: Request) -> Response:
     """GET /metrics — Prometheus text exposition format for console metrics."""
     cm: ConsoleMetrics = request.app.state.console_metrics
@@ -19369,6 +19391,7 @@ def create_app(
                 ],
             ),
             Route("/health", health),
+            Route("/ready", ready),
             Route("/metrics", console_metrics_endpoint),
             Route("/openapi.json", _openapi_handler),
             Route("/docs", _docs_handler),
