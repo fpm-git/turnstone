@@ -456,6 +456,11 @@ def _validate_git(args: list[Token]) -> bool:
             "--verify",
             "HEAD",
         }
+        # `git rev-parse <arg>` is a pure lookup for ANY ref/rev expression:
+        # it writes nothing and reads nothing outside the repo.  Keep the
+        # flag allowlist, but accept non-flag arguments so probes like
+        # `git rev-parse --is-inside-work-tree` outside a repo answer
+        # deterministically instead of falling through to the ask card.
         return all(
             (t.text in ok_flags) or (not t.text.startswith("-") and not _is_sensitive_path(t.text))
             for t in rest
