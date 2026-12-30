@@ -1651,9 +1651,7 @@ class TestNoWayAround:
 
         assert len(preparers) == len(BUILTIN_TOOL_NAMES) + 1
         expected = dict.fromkeys(preparers, _IN_THE_TABLE)
-        expected["_prepare_bash"] = _IN_THE_TABLE | {
-            ("console/server.py", "admin_simulate_policy")
-        }
+        expected["_prepare_bash"] = _IN_THE_TABLE | {("console/server.py", "admin_simulate_policy")}
         assert references == expected
 
     def test_only_the_plant_call_makes_an_offer(self) -> None:
