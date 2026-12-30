@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+from turnstone.core import decision_audit
 from turnstone.core.log import get_logger
 from turnstone.core.workstream import session_persistence_state
 
@@ -192,6 +193,26 @@ _AGENT_TRAJECTORY_CAP = 256
 # the budget the oldest agents go first; one larger than the whole budget is
 # not retained.
 _AGENT_TRAJECTORY_BUDGET_BYTES = 16 * 1024 * 1024
+
+
+def _matched_policy_info(
+    verdicts: dict[str, str | None] | None,
+    storage: Any,
+    policy_name: str,
+) -> dict[str, Any] | None:
+    """The winning policy row for ``policy_name``, for the decision record.
+
+    Read-only: it re-runs the same priority-order match the evaluator used, so
+    it can never change a decision — it only names the row that made it.
+    """
+    if storage is None or verdicts is None:
+        return None
+    try:
+        from turnstone.core.policy import matched_policy_info
+
+        return matched_policy_info(storage, policy_name)
+    except Exception:
+        return None
 
 
 def _policy_denial_message(denied_names: list[str]) -> str:
@@ -2205,6 +2226,14 @@ class SessionUIBase:
                     cycle.cycle_id,
                     exc_info=True,
                 )
+            for it in cycle.items:
+                decision_audit.record_human_resolution(
+                    it,
+                    ws_id=self.ws_id,
+                    decision=decision_str,
+                    resolver_principal_id=cycle.resolver_principal_id or "",
+                    always=effective_always,
+                )
         finally:
             self._end_approval_admission()
         if pending:
@@ -2573,6 +2602,13 @@ class SessionUIBase:
                     it["denial_msg"] = f"Blocked by tool policy (pattern match for '{policy_name}')"
                     it["_refused_by"] = "policy"
                     denied_names.append(policy_name)
+                    decision_audit.record_policy_decision(
+                        it,
+                        ws_id=self.ws_id,
+                        verdict=verdict,
+                        matched=_matched_policy_info(verdicts, storage, policy_name),
+                        initial_decision="deny",
+                    )
                 elif verdict == "allow":
                     # Admin-defined ``allow`` rule fires the
                     # auto-approve gate without any UI prompt.
@@ -2581,10 +2617,24 @@ class SessionUIBase:
                     # the prompt and why.
                     it["needs_approval"] = False
                     self._tag_auto_approved([it], AutoApproveReason.POLICY)
+                    decision_audit.record_policy_decision(
+                        it,
+                        ws_id=self.ws_id,
+                        verdict=verdict,
+                        matched=_matched_policy_info(verdicts, storage, policy_name),
+                        initial_decision="allow",
+                    )
                 else:
                     if verdict == "ask":
                         policy_asked.add(id(it))
                     still_pending.append(it)
+                    decision_audit.record_policy_decision(
+                        it,
+                        ws_id=self.ws_id,
+                        verdict=verdict,
+                        matched=_matched_policy_info(verdicts, storage, policy_name),
+                        initial_decision="ask",
+                    )
             if denied_names:
                 # A denied call never reaches a person as an approval question.
                 # It is refused here and reported as a tool error; only the
@@ -3787,6 +3837,10 @@ class SessionUIBase:
                 it["auto_approve_reason"] = source_map.get(name, reason)
             else:
                 it["auto_approve_reason"] = reason
+            # The policy branch already recorded this call with the matched
+            # row; recording it again here would double the event.
+            if it.get("_refused_by") != "policy" and it.get("auto_approve_reason") != "policy":
+                decision_audit.record_auto_approved(it, ws_id=self.ws_id, reason=reason)
 
     def _persist_auto_approved_heuristic_verdicts(
         self,

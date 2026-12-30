@@ -127,3 +127,29 @@ def evaluate_loaded_tool_policies(
                 break
         results[name] = result
     return results
+
+
+def matched_policy_info(
+    storage: StorageBackend,
+    name: str,
+    org_id: str = "",
+) -> dict[str, Any] | None:
+    """The policy row that wins for ``name``, or None when nothing matches.
+
+    Same priority order as :func:`evaluate_loaded_tool_policies` (highest
+    priority first, first match wins) so the audit record names the exact row
+    that decided the call.  Read-only: it never changes a decision.
+    """
+    policies = _cache.get(storage, org_id)
+    if policies is None:
+        return None
+    for policy in policies:
+        if not policy.get("enabled", True):
+            continue
+        if fnmatch.fnmatch(name, policy.get("tool_pattern", "")):
+            return {
+                "name": policy.get("name", ""),
+                "pattern": policy.get("tool_pattern", ""),
+                "priority": policy.get("priority"),
+            }
+    return None
