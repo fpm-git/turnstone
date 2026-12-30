@@ -8835,6 +8835,107 @@ async def admin_list_policies(request: Request) -> JSONResponse:
     return JSONResponse({"policies": storage.list_tool_policies()})
 
 
+async def admin_simulate_policy(request: Request) -> JSONResponse:
+    """POST /v1/api/admin/policies/simulate — evaluate calls WITHOUT running them.
+
+    The deterministic oracle for the approval gate: runs the real label
+    computation (``_prepare_bash``) and the real policy evaluation over the
+    live policy set, in memory, and returns the label, the winning policy row
+    and the decision for each call.  No subprocess, no model call, no tool
+    execution — so CI and a post-deploy check can verify that the deployed
+    {image + policy set + settings} produce the intended verdict, which is
+    exactly what an agent-graded smoke test could never prove.
+
+    Body: ``{"calls": [{"command": "...", "background": false}, ...]}``
+    Response: ``{"results": [{command, approval_label, policy_action,
+    matched_policy, decision}], "policy_bundle_sha256": ...}``
+    """
+    from turnstone.core.auth import require_permission
+    from turnstone.core.policy import evaluate_loaded_tool_policies, matched_policy_info
+    from turnstone.core.web_helpers import require_storage_or_503
+
+    storage, err = require_storage_or_503(request)
+    if err:
+        return err
+    err = require_permission(request, "admin.policies")
+    if err:
+        return err
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    calls = body.get("calls")
+    if not isinstance(calls, list) or not calls:
+        return JSONResponse({"error": "body.calls must be a non-empty list"}, status_code=400)
+
+    from unittest.mock import MagicMock
+
+    from turnstone.core import policy_contract
+    from turnstone.core.session import ChatSession
+
+    results: list[dict[str, Any]] = []
+    try:
+        session = ChatSession(
+            client=MagicMock(),
+            model="simulate",
+            ui=MagicMock(),
+            instructions=None,
+            temperature=0.0,
+            max_tokens=1,
+            tool_timeout=1,
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        return JSONResponse({"error": f"session build failed: {exc}"}, status_code=500)
+
+    tool_names: list[str] = []
+    prepared: list[dict[str, Any]] = []
+    for index, call in enumerate(calls):
+        if not isinstance(call, dict):
+            return JSONResponse({"error": f"calls[{index}] must be an object"}, status_code=400)
+        command = str(call.get("command", ""))
+        args: dict[str, Any] = {"command": command}
+        if call.get("background"):
+            args["run_in_background"] = True
+        item = session._prepare_bash(f"sim-{index}", args)
+        prepared.append(item)
+        label = item.get("approval_label") or item.get("func_name", "bash")
+        tool_names.append(label)
+
+    verdicts = evaluate_loaded_tool_policies(storage, tool_names) if tool_names else {}
+    if verdicts is None:
+        return JSONResponse({"error": "tool policies could not be read"}, status_code=503)
+
+    for item, label in zip(prepared, tool_names, strict=True):
+        matched = matched_policy_info(storage, label)
+        action = verdicts.get(label)
+        if action == "deny":
+            decision = "deny"
+        elif action == "allow":
+            decision = "allow"
+        elif action == "ask":
+            decision = "ask"
+        else:
+            decision = "ask"  # unmatched falls through to the human prompt
+        results.append(
+            {
+                "command": item.get("preview", ""),
+                "approval_label": label,
+                "policy_action": action if action is not None else "unmatched",
+                "matched_policy": (matched or {}).get("name"),
+                "matched_policy_priority": (matched or {}).get("priority"),
+                "decision": decision,
+            }
+        )
+
+    rows = storage.list_tool_policies()
+    return JSONResponse(
+        {
+            "results": results,
+            "policy_bundle_sha256": policy_contract.policy_bundle_sha256(rows),
+        }
+    )
+
+
 async def admin_create_policy(request: Request) -> JSONResponse:
     """POST /v1/api/admin/policies — create a tool policy."""
     import uuid
@@ -18878,6 +18979,7 @@ def create_app(
                     # Governance: Tool policies
                     Route("/api/admin/policies", admin_list_policies),
                     Route("/api/admin/policies", admin_create_policy, methods=["POST"]),
+                    Route("/api/admin/policies/simulate", admin_simulate_policy, methods=["POST"]),
                     Route(
                         "/api/admin/policies/{policy_id}",
                         admin_update_policy,
