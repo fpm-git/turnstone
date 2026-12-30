@@ -14,6 +14,26 @@ class Token:
     is_op: bool = False
 
 
+# Absolute read roots (comma-separated, same env pattern as the kubeconfigs).
+# The default covers the pod's mounted git working dirs: /workspace (the
+# PVC) and /home/jonathon/git (the host-git bind mounts agents clone into).
+# Read-only access only: secret/kubeconfig/.git-internal deny checks still
+# apply underneath these roots.
+_DEFAULT_READ_ROOTS = ("/workspace", "/home/jonathon/git")
+
+
+def _read_roots() -> tuple[str, ...]:
+    raw = os.environ.get("TURNSTONE_RO_READ_ROOTS", "").strip()
+    if raw:
+        return tuple(p.rstrip("/") for p in raw.split(",") if p.strip())
+    return _DEFAULT_READ_ROOTS
+
+
+def _is_under_read_root(arg: str) -> bool:
+    """Absolute path is inside (or exactly at) one of the read roots."""
+    return any(arg == root or arg.startswith(root + "/") for root in _read_roots())
+
+
 # Configurable via env (comma-separated) so fork code stays cluster-portable.
 _DEFAULT_KUBECONFIGS = (
     "/run/turnstone-kubeconfigs/prod.yaml",
@@ -158,30 +178,32 @@ def _is_sensitive_path(arg: str) -> bool:
     return low.startswith(".env.") or "/.env" in low
 
 
-def _is_safe_workspace_dir(path: str) -> bool:
+def _is_safe_read_dir(path: str) -> bool:
     if not path or _is_sensitive_path(path):
         return False
     if any(c in path for c in ("*", "?", "[")):
         return False
-    return path == "/workspace" or path.startswith("/workspace/")
+    return _is_under_read_root(path)
 
 
 def _is_allowed_read_path(tok: Token) -> bool:
-    """Restrict filesystem path arguments to /workspace or relative paths inside it.
+    """Restrict filesystem path arguments to the read roots or relative paths.
 
-    Blocks absolute paths outside /workspace (preventing glob smuggling such as
-    /r*n/turnstone-s*/*), dot-segment globs (.g*t, .e*), .., .git, and secrets.
+    Blocks absolute paths outside the read roots (preventing glob smuggling
+    such as /r*n/turnstone-s*/*), dot-segment globs (.g*t, .e*), .., .git,
+    and secrets.
     """
     arg = tok.text
     if not arg or _is_sensitive_path(arg):
         return False
-    if arg.startswith("/") and not (arg == "/workspace" or arg.startswith("/workspace/")):
+    if arg.startswith("/") and not _is_under_read_root(arg):
         return False
     return not (
         tok.quoted == ""
         and any(c in arg for c in ("*", "?", "["))
         and (
-            not arg.startswith("/workspace/") or any(seg.startswith(".") for seg in arg.split("/"))
+            not any(arg.startswith(root + "/") for root in _read_roots())
+            or any(seg.startswith(".") for seg in arg.split("/"))
         )
     )
 
@@ -323,7 +345,7 @@ def _validate_git(args: list[Token]) -> bool:
         if flag == "--no-pager":
             i += 1
         elif flag == "-C":
-            if i + 1 >= len(args) or not _is_safe_workspace_dir(args[i + 1].text):
+            if i + 1 >= len(args) or not _is_safe_read_dir(args[i + 1].text):
                 return False
             i += 2
         else:
@@ -468,6 +490,44 @@ def _validate_git(args: list[Token]) -> bool:
         )
     if subcmd == "remote":
         return [t.text for t in rest] in ([], ["-v"], ["--verbose"])
+    if subcmd == "ls-remote":
+        # Read-only refs/URL probe. Closed flag set: no --upload-pack (git
+        # runs the command it names), no -o/--server-option, no --exec, no
+        # -p/--porcelain surprises. Refspec arguments stay path-checked.
+        ok_bool = {
+            "--heads",
+            "--tags",
+            "--get-url",
+            "--refs",
+            "--quiet",
+            "--symref",
+            "--no-cache",
+        }
+        seen_get_url = False
+        j = 0
+        arg_count = 0
+        while j < len(rest):
+            a = rest[j].text
+            if a.startswith("-") and a != "-":
+                if a in ok_bool:
+                    if a == "--get-url":
+                        seen_get_url = True
+                    j += 1
+                    continue
+                if "=" in a:
+                    fl, _val = a.split("=", 1)
+                    if fl not in ok_bool:
+                        return False
+                    j += 1
+                    continue
+                # Blocks -o/--server-option, --upload-pack, -p/--porcelain=1...
+                return False
+            if not _is_allowed_read_path(rest[j]):
+                return False
+            arg_count += 1
+            j += 1
+        # --get-url prints the configured URL: exactly one repository argument
+        return not (seen_get_url and arg_count != 1)
     if subcmd == "tag":
         return [t.text for t in rest] in ([], ["-l"], ["--list"])
     return False
@@ -791,7 +851,7 @@ def _validate_segment(seg: list[Token]) -> bool:
 
     name, args = cmd_tok.text, seg[1:]
     if name == "cd":
-        return len(args) == 1 and _is_safe_workspace_dir(args[0].text)
+        return len(args) == 1 and _is_safe_read_dir(args[0].text)
     if name in ("pwd", "whoami", "true"):
         return len(args) == 0
     if name == "date":

@@ -36,6 +36,20 @@ from turnstone.core.bash_readonly import is_safe_read_only_bash
         "find /workspace/Floatplane-helm -maxdepth 3 -name '*.yaml' -type f",
         "sed -n '1,50p' /workspace/Floatplane-helm/README.md",
         "rg -n 'turnstone' /workspace/Floatplane-helm/configs/",
+        # host-git bind mounts (2026-12-29: read roots extended past /workspace)
+        "ls /home/jonathon/git/ 2>/dev/null; ls /workspace/ 2>/dev/null; pwd",
+        "ls -la /home/jonathon/git/turnstone",
+        "cd /home/jonathon/git/Floatplane-helm && git diff --stat",
+        "git -C /home/jonathon/git/turnstone log --oneline -n 5",
+        "cat /home/jonathon/git/turnstone/README.md | head -n 20",
+        "rg -n turnstone /home/jonathon/git/turnstone/turnstone",
+        # read-only git ls-remote (closed flags; network read)
+        "git ls-remote --heads origin",
+        "git ls-remote origin refs/heads/main",
+        "git ls-remote --get-url origin",
+        "git ls-remote --symref origin HEAD",
+        "git ls-remote origin 2>&1",
+        "git ls-remote --heads origin && git status",
     ],
 )
 def test_allows_verified_readonly_commands(cmd: str) -> None:
@@ -68,6 +82,18 @@ def test_allows_verified_readonly_commands(cmd: str) -> None:
         "git diff --no-index /dev/null /run/turnstone-secrets/litellm_api_key",  # diff --no-index
         "xargs -t touch echo",  # CVE-2025-66032
         "history -s id; history -a ~/.bashrc",  # CVE-2025-66032
+        # git ls-remote bypasses (Flatt 2026: --upload-pack runs a command)
+        'git ls-remote --upload-pack="touch /tmp/pwn" origin',
+        "git ls-remote --upload-pack=touch origin",
+        "git ls-remote -o Foo=Bar origin",
+        "git ls-remote --exec=touch origin",
+        # read roots do not extend to dotfiles/home outside them
+        "ls /home/jonathon/.ssh",
+        "cd /home/jonathon && ls",
+        "ls ~",
+        "cat /home/jonathon/git/turnstone/.git/config",
+        "ls /home/jonathon/git/turnstone/.g*t",
+        "ls /r*n/turnstone-s*/*",  # CVE-2025-66032
         # Kubernetes & pod secret bypasses
         "kubectl --kubeconfig /workspace/evil-kc.yaml get pods",  # exec plugin RCE
         "kubectl --kubeconfig /run/turnstone-kubeconfigs/prod.yaml config view --raw",
