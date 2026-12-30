@@ -2448,6 +2448,7 @@ slack = [
 ]
 test = [
     { name = "aiohttp" },
+    { name = "anyio" },
     { name = "fonttools", extra = ["woff"] },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -2459,6 +2460,7 @@ requires-dist = [
     { name = "aiohttp", marker = "extra == 'slack'", specifier = ">=3.9" },
     { name = "aiohttp", marker = "extra == 'test'", specifier = ">=3.9" },
     { name = "alembic", specifier = ">=1.14" },
+    { name = "anyio", marker = "extra == 'test'", specifier = ">=4.16,<4.17" },
     { name = "altair", specifier = ">=6.0" },
     { name = "anthropic", specifier = ">=2.17,<3" },
     { name = "bcrypt", specifier = ">=4.0" },
