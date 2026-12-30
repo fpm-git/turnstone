@@ -38,6 +38,11 @@ class TestIsPublicPath:
     def test_health(self):
         assert is_public_path("/health") is True
 
+    def test_ready_is_public(self):
+        """The kube readiness probe has no token; a 401 here would mark every
+        pod not-ready (the 2026-12-30 rollout wedged exactly this way)."""
+        assert is_public_path("/ready") is True
+
     def test_metrics(self):
         assert is_public_path("/metrics") is True
 

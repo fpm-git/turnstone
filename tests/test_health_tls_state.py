@@ -63,3 +63,14 @@ def test_health_tls_fallback_visible(make_client):
     resp = make_client(tls_state="fallback").get("/health")
     assert resp.status_code == 200
     assert resp.json()["tls"] == "fallback"
+
+
+def test_ready_is_probe_reachable_and_reports_contract(make_client):
+    """/ready is the kube readiness gate: it must be reachable WITHOUT a token
+    (probes carry none) and report the policy contract. 2026-12-30: it shipped
+    un-exempted and every pod went not-ready behind an authenticated 401."""
+    resp = make_client().get("/ready")
+    assert resp.status_code in (200, 503)  # 503 only when the contract fails
+    body = resp.json()
+    assert body["status"] in ("ready", "not_ready")
+    assert "policy_contract" in body

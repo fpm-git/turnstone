@@ -778,6 +778,11 @@ PUBLIC_PATHS: frozenset[str] = frozenset(
     {
         "/",
         "/health",
+        # Readiness gate for kube probes. Public like /health on purpose: it
+        # reveals only the policy-contract booleans, and an authenticated
+        # 401 would make every pod "not ready" (the 2026-12-30 rollout wedged
+        # exactly this way until /ready was exempted).
+        "/ready",
         "/metrics",
         "/openapi.json",
         "/docs",
