@@ -15,6 +15,7 @@ path — they do not re-test the gate logic itself.
 from __future__ import annotations
 
 import queue
+import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -91,12 +92,25 @@ def test_deny_emits_a_decision_record_with_the_winning_policy() -> None:
 
 def test_ask_emits_a_record_and_a_human_resolution() -> None:
     """An ask call records the pending decision, and the human answer records
-    the resolution with the server-verified principal."""
+    the resolution with the server-verified principal.
+
+    The resolver runs on its own thread (``resolve_when_pending``), so its
+    ``tool.decision.resolved`` record can land after ``approve_tools`` returns
+    and after the patch context exits.  Capture every audit call into a list
+    for the whole test instead of reading the mock's ``call_args_list`` inside
+    the ``with`` block, and join the resolver before asserting.
+    """
+
     from tests.conftest import resolve_when_pending
 
     ui = WebUI(ws_id="ws-test")
     items = [_item("c1", "bash", "bash")]
     storage = MagicMock()
+    captured: list = []
+
+    def _capture(event, *args, **kwargs):
+        captured.append((event, args, kwargs))
+
     timer = resolve_when_pending(ui, True)
     timer.start()
 
@@ -104,21 +118,31 @@ def test_ask_emits_a_record_and_a_human_resolution() -> None:
         with (
             _patch_storage(storage),
             _patch_policies({"bash": "ask"}),
-            patch.object(decision_audit, "log") as audit_log,
+            patch.object(decision_audit.log, "info", side_effect=_capture),
         ):
             ui.approve_tools(items)
+            # The resolver thread emits ``tool.decision.resolved`` asynchronously
+            # — it can land after ``approve_tools`` returns. Waiting OUTSIDE the
+            # context reads a mock that no longer receives the call (the patch
+            # has been torn down and the record goes to the real logger), so the
+            # bounded wait happens here, inside the context.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if any(e == "tool.decision.resolved" for e, _, _ in captured):
+                    break
+                time.sleep(0.005)
     finally:
         timer.cancel()
 
-    events = [c for c in audit_log.info.call_args_list]
-    decisions = [c for c in events if c.args[0] == "tool.decision"]
-    resolved = [c for c in events if c.args[0] == "tool.decision.resolved"]
+    events = [(e, a, k) for e, a, k in captured]
+    decisions = [(e, a, k) for e, a, k in events if e == "tool.decision"]
+    resolved = [(e, a, k) for e, a, k in events if e == "tool.decision.resolved"]
     assert len(decisions) == 1
-    assert decisions[0].kwargs["initial_decision"] == "ask"
-    assert decisions[0].kwargs["final_decision"] == "pending"
+    assert decisions[0][2]["initial_decision"] == "ask"
+    assert decisions[0][2]["final_decision"] == "pending"
     assert len(resolved) == 1
-    assert resolved[0].kwargs["final_decision"] in ("allow", "deny")
-    assert resolved[0].kwargs["actor_type"] == "human"
+    assert resolved[0][2]["final_decision"] in ("allow", "deny")
+    assert resolved[0][2]["actor_type"] == "human"
 
 
 def test_policy_allow_records_the_auto_approval() -> None:

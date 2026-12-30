@@ -136,6 +136,25 @@ class _PendingResolver:
                 if self._before is not None:
                     self._before()
                 self._ui.resolve_approval(*self._args, **self._kwargs)
+                # The slot can be visible before the cycle's prompt bundle is
+                # fully published (registration and publication_done are two
+                # steps). Resolving in that window makes resolve_approval take
+                # its "no cycle / admission not started" early return, so the
+                # answer is dropped and the caller's post-approval assertions
+                # see no resolution at all. Wait for publication, and retry
+                # while the cycle is still live but unresolved.
+                deadline2 = time.monotonic() + 5.0
+                while time.monotonic() < deadline2:
+                    if self._cancelled.is_set():
+                        return
+                    cycles = getattr(self._ui, "_approval_cycles", None) or {}
+                    live = [c for c in cycles.values() if not getattr(c, "resolved", False)]
+                    if not live:
+                        return  # resolved (or the cycle went away): done
+                    if all(c.publication_done.is_set() for c in live):
+                        self._ui.resolve_approval(*self._args, **self._kwargs)
+                        return
+                    time.sleep(0.001)
                 return
             time.sleep(0.001)
         # Deadline without registration: approve_tools isn't parked on the
