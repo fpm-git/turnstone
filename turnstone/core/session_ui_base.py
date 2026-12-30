@@ -194,6 +194,19 @@ _AGENT_TRAJECTORY_CAP = 256
 _AGENT_TRAJECTORY_BUDGET_BYTES = 16 * 1024 * 1024
 
 
+def _policy_denial_message(denied_names: list[str]) -> str:
+    """The batch refusal text for calls an admin policy denied.
+
+    Names the patterns so the model can tell *which* call was refused instead
+    of retrying the same one; a single distinct denial keeps the plain text
+    callers and tests already match.
+    """
+    distinct = list(dict.fromkeys(denied_names))
+    if len(distinct) == 1:
+        return "Blocked by tool policy"
+    return f"Blocked by tool policy ({', '.join(distinct)})"
+
+
 def _trajectory_bytes(steps: list[dict[str, Any]]) -> int:
     """The UTF-8 size of a projected sub-trajectory's text."""
     return sum(
@@ -2551,6 +2564,7 @@ class SessionUIBase:
                     it["_refused_by"] = "policy"
                 return _refuse_by_policy("Tool policies could not be read")
             still_pending = []
+            denied_names: list[str] = []
             for it in pending:
                 policy_name = it.get("approval_label", "") or it.get("func_name", "")
                 verdict = verdicts.get(policy_name)
@@ -2558,6 +2572,7 @@ class SessionUIBase:
                     it["denied"] = True
                     it["denial_msg"] = f"Blocked by tool policy (pattern match for '{policy_name}')"
                     it["_refused_by"] = "policy"
+                    denied_names.append(policy_name)
                 elif verdict == "allow":
                     # Admin-defined ``allow`` rule fires the
                     # auto-approve gate without any UI prompt.
@@ -2570,9 +2585,17 @@ class SessionUIBase:
                     if verdict == "ask":
                         policy_asked.add(id(it))
                     still_pending.append(it)
-            # If all were resolved by policy, check if any were denied
-            if not still_pending and any(it.get("denied") for it in items):
-                return _refuse_by_policy("Blocked by tool policy")
+            if denied_names:
+                # A denied call never reaches a person as an approval question.
+                # It is refused here and reported as a tool error; only the
+                # surviving ``ask`` calls continue to the card below.  Leaving
+                # the denial inside a mixed batch rendered as one card whose
+                # "Approve all" sat beside a call an admin had denied.
+                self._record_auto_approves(items)
+                self._persist_auto_approved_heuristic_verdicts(items)
+                self._enqueue({"type": "tool_info", "items": self._serialize_approval_items(items)})
+            if not still_pending and denied_names:
+                return False, _policy_denial_message(denied_names)
             pending = still_pending
         if _cancelled():
             return False, "Cancelled by user"
