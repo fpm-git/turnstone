@@ -1339,7 +1339,10 @@ class TestTaskAgentStreamAbort:
         with (
             patch.object(session, "_prepare_tool", side_effect=fake_prepare),
             patch.object(session, "_evaluate_intent", return_value=None),
-            patch("turnstone.core.storage._registry.get_storage", return_value=None),
+            # A storage stub, not None: a missing storage handle now fails
+            # closed (policies cannot be checked, so nothing runs), which would
+            # prevent the approval cycle these tests are about from existing.
+            patch("turnstone.core.storage._registry.get_storage", return_value=MagicMock()),
             patch("turnstone.core.policy.evaluate_loaded_tool_policies", return_value={}),
         ):
             agent.start()
@@ -1594,7 +1597,10 @@ class TestTaskAgentStreamAbort:
         with (
             patch.object(session, "_prepare_tool", side_effect=prepare_tool),
             patch.object(session, "_evaluate_intent", return_value=None),
-            patch("turnstone.core.storage._registry.get_storage", return_value=None),
+            # A storage stub, not None: a missing storage handle now fails
+            # closed (policies cannot be checked, so nothing runs), which would
+            # prevent the approval cycle these tests are about from existing.
+            patch("turnstone.core.storage._registry.get_storage", return_value=MagicMock()),
             patch("turnstone.core.policy.evaluate_loaded_tool_policies", return_value={}),
         ):
             task = self._start_task(session, item, outcomes)

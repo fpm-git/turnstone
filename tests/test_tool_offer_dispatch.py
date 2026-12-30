@@ -1637,13 +1637,24 @@ class TestNoWayAround:
     def test_a_preparer_is_named_only_in_the_dispatch_table(self, tmp_db) -> None:
         """No code calls a tool's preparer by name: each is reached through the table, behind
         the offer check. The names are read from the table, so a tool added later is held to
-        this without being listed."""
+        this without being listed.
+
+        The one sanctioned exception is the admin policy simulator
+        (``console/server.py::admin_simulate_policy``): it exists to answer "what
+        WOULD this call do" against the live policy set, so it names the bash
+        preparer directly and runs nothing.  It is listed here, not hidden, so
+        the invariant still fails for any other caller.
+        """
         preparers = {preparer.__name__ for preparer in _session()._tool_preparers().values()}
 
         references = _Scan(preparers).references
 
         assert len(preparers) == len(BUILTIN_TOOL_NAMES) + 1
-        assert references == dict.fromkeys(preparers, _IN_THE_TABLE)
+        expected = dict.fromkeys(preparers, _IN_THE_TABLE)
+        expected["_prepare_bash"] = _IN_THE_TABLE | {
+            ("console/server.py", "admin_simulate_policy")
+        }
+        assert references == expected
 
     def test_only_the_plant_call_makes_an_offer(self) -> None:
         """A loop cannot hand dispatch a set of its own: the one place production builds an
