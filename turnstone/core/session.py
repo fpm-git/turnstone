@@ -71,6 +71,8 @@ from turnstone.core.background_shells import (
 )
 from turnstone.core.bash_readonly import (
     _is_sensitive_path,
+    bash_git_write_command,
+    bash_references_outside_workspace,
     bash_typed_tool_command,
     is_safe_read_only_bash,
 )
@@ -20636,6 +20638,15 @@ class ChatSession:
                 approval_label = "bash:read_only"
             elif bash_typed_tool_command(command) is not None:
                 approval_label = "bash:typed_tool"
+            elif bash_git_write_command(command):
+                # narrow deterministic git add/commit/push form; the admin
+                # policy allow-bash-git-write auto-approves exactly this subset
+                approval_label = "bash:git_write"
+            elif bash_references_outside_workspace(command):
+                # an absolute path outside the pod's own storage cannot exist
+                # here: deny deterministically instead of holding an unattended
+                # run on a human card (admin policy deny-bash-outside-workspace)
+                approval_label = "bash:outside_workspace"
             else:
                 approval_label = "bash"
 

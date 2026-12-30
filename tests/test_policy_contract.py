@@ -34,6 +34,20 @@ _BASE = [
         "enabled": True,
     },
     {
+        "name": "allow-bash-git-write",
+        "tool_pattern": "bash:git_write",
+        "action": "allow",
+        "priority": 110,
+        "enabled": True,
+    },
+    {
+        "name": "deny-bash-outside-workspace",
+        "tool_pattern": "bash:outside_workspace",
+        "action": "deny",
+        "priority": 115,
+        "enabled": True,
+    },
+    {
         "name": "ask-write-sensitive",
         "tool_pattern": "write_file:sensitive",
         "action": "ask",

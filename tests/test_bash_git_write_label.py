@@ -1,0 +1,166 @@
+"""Tests for the deterministic git-write and outside-workspace bash labels.
+
+``bash_git_write_command`` verifies the narrow ``git add|commit|push`` form
+that gets the ``bash:git_write`` label (admin policy auto-approves exactly
+that subset).  ``bash_references_outside_workspace`` lexically detects an
+absolute path outside the pod's own storage; such commands get
+``bash:outside_workspace`` so the admin policy denies them deterministically
+instead of holding an unattended run on a human card.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from tests._session_helpers import make_session
+from turnstone.core.bash_readonly import (
+    bash_git_write_command,
+    bash_references_outside_workspace,
+    is_safe_read_only_bash,
+)
+from turnstone.core.storage import get_storage
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git add -A",
+        "git add file.txt",
+        "git add /workspace/repo/x.py",
+        'git commit -m "msg"',
+        "git commit -m msg",
+        "git commit -m msg -a",
+        "git push origin turnstone/x",
+        "git push turnstone/x",
+        "git -C /workspace/Floatplane-helm commit -m x",
+        "git add -A && git commit -m x && git push origin turnstone/x",
+        'git commit -m "turnstone: x"',
+    ],
+)
+def test_detects_narrow_git_write(cmd: str) -> None:
+    assert bash_git_write_command(cmd) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "git push --force origin main",
+        "git push -f origin main",
+        "git push --delete origin turnstone/x",
+        "git push origin main:main",  # refspec
+        "git push -u origin turnstone/x",  # upstream reconfigure
+        "git push --tags",
+        "git commit --amend -m x",
+        "git commit --allow-empty -m x",
+        "git checkout main",
+        "git rebase -i HEAD~2",
+        "git reset --hard HEAD",
+        "git clean -fd",
+        "git stash",
+        "git config user.name x",
+        "git add -i",
+        "git add /etc/passwd",  # path outside the workspace
+        "git -c core.fsmonitor=x commit -m y",  # CVE-2026-85735 shape
+        "git --git-dir=/x commit -m y",
+        "git status --short",  # read-only, not a write
+        "git",
+        "git add -A; rm -rf /",  # a non-git segment disqualifies the whole command
+        "python3 /workspace/x.py",
+    ],
+)
+def test_rejects_everything_else(cmd: str) -> None:
+    assert bash_git_write_command(cmd) is False
+
+
+def test_git_write_is_never_read_only() -> None:
+    for cmd in ("git add -A", "git commit -m x", "git push origin turnstone/x"):
+        assert is_safe_read_only_bash(cmd) is False
+
+
+@pytest.mark.parametrize(
+    ("cmd", "expected"),
+    [
+        ("ls /home/jonathon/git/", True),
+        ("ls /home", True),
+        ("cat /opt/foo/x", True),
+        ("ls /var/log", True),
+        ("ls /etc/hosts", True),
+        # pod storage and runtime paths are not "outside"
+        ("ls /workspace", False),
+        ("cat /workspace/Floatplane-helm/README.md", False),
+        ("ls /data", False),
+        ("ls /tmp", False),
+        ("python3 /tmp/x.py", False),
+        ("ls /run/turnstone-kubeconfigs/prod.yaml", False),
+        ("ls /run/turnstone-secrets", False),
+        ("cat /etc/passwd", False),
+        ("ls /usr/bin", False),
+        # relative paths and bare words never match
+        ("ls relative/dir", False),
+        ("kubectl get nodes", False),
+        ("git status --short", False),
+        ("echo hi", False),
+    ],
+)
+def test_outside_workspace_detection(cmd: str, expected: bool) -> None:
+    assert bash_references_outside_workspace(cmd) is expected
+
+
+def _session():
+    s = make_session()
+    get_storage().register_workstream(
+        s.ws_id,
+        user_id=s._user_id,
+        kind=s._kind,
+        parent_ws_id=s._parent_ws_id,
+    )
+    return s
+
+
+def test_prepare_bash_emits_git_write_label():
+    s = _session()
+    try:
+        p = s._prepare_bash("c1", {"command": "git add -A && git commit -m x"})
+        assert p["needs_approval"] is True
+        assert p["approval_label"] == "bash:git_write"
+    finally:
+        s.close()
+
+
+def test_prepare_bash_outside_workspace_label():
+    s = _session()
+    try:
+        p = s._prepare_bash("c1", {"command": "ls /home/jonathon/git/"})
+        assert p["approval_label"] == "bash:outside_workspace"
+    finally:
+        s.close()
+
+
+def test_prepare_bash_typed_tool_still_wins_over_git_write():
+    # gh is a typed tool, not a git write; ordering must not leak the label
+    s = _session()
+    try:
+        p = s._prepare_bash("c1", {"command": "gh pr view 1"})
+        assert p["approval_label"] == "bash:typed_tool"
+    finally:
+        s.close()
+
+
+def test_prepare_bash_read_only_still_wins():
+    s = _session()
+    try:
+        p = s._prepare_bash("c1", {"command": "ls /workspace && git status"})
+        assert p["approval_label"] == "bash:read_only"
+    finally:
+        s.close()
+
+
+def test_prepare_bash_background_git_write_is_not_labelled():
+    s = _session()
+    try:
+        p = s._prepare_bash(
+            "c1", {"command": "git push origin turnstone/x", "run_in_background": True}
+        )
+        assert p["approval_label"] == "bash"
+    finally:
+        s.close()

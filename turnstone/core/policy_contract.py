@@ -33,6 +33,10 @@ REQUIRED_POLICIES: tuple[tuple[str, str], ...] = (
     ("bash*", "ask"),
     # a bash command with a typed MCP tool is refused, not asked
     ("bash:typed_tool", "deny"),
+    # the narrow git add/commit/push form auto-approves (2026-12-30)
+    ("bash:git_write", "allow"),
+    # an absolute path outside the pod's storage is refused, not asked
+    ("bash:outside_workspace", "deny"),
     # sensitive writes ask
     ("write_file:sensitive", "ask"),
 )

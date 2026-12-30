@@ -928,3 +928,192 @@ def bash_typed_tool_command(command: str) -> str | None:
         if tool is not None:
             return tool
     return None
+
+
+# ---------------------------------------------------------------------------
+# Deterministic git-write label
+#
+# `git add` / `git commit` / `git push` are writes, so they never get
+# ``bash:read_only``; without a label of their own they fall into ``ask bash*``
+# and every delivery step raised a human card.  This verifier gives the narrow
+# write form its own deterministic label (``bash:git_write``) so one admin
+# policy row can allow exactly this subset:
+#
+#   * every segment is ``git`` (optionally ``--no-pager`` / ``-C <workspace>``)
+#     with subcommand add | commit | push;
+#   * push is branch-scoped: ``git push [<remote>] <branch>`` where branch and
+#     remote match ^[A-Za-z0-9._/-]+$ — no refspecs, no ``--force``/``-f``, no
+#     ``--delete``, no ``--tags``, no ``-u``/``--set-upstream`` (a missing
+#     upstream must fail loudly, not silently reconfigure the branch);
+#   * commit carries no amend/allow-empty/etc. beyond -m/-m messages;
+#   * no path argument leaves /workspace.
+#
+# The GitHub App installation, branch rulesets and the credential helper stay
+# the real write/merge boundaries; this label only decides that the *local*
+# git steps do not need a human card.  Everything else (checkout, rebase,
+# reset, merge, clean, stash, config, ...) keeps the plain ``bash`` label.
+# ---------------------------------------------------------------------------
+
+_GIT_WRITE_SUBCOMMANDS = frozenset({"add", "commit", "push"})
+_GIT_WRITE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+_GIT_WRITE_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_GIT_COMMIT_OK_FLAGS = frozenset({"-m", "--message", "-a", "--all", "--allow-empty"})
+
+
+def _is_git_write_add(args: list[Token]) -> bool:
+    """git add [-A|--all] [-p?] <workspace paths...>; never -i/-e/--edit."""
+    if not args:
+        return False
+    i = 0
+    while i < len(args):
+        a = args[i].text
+        if a in ("-A", "--all", "-u", "--update", "-n", "--dry-run"):
+            i += 1
+            continue
+        if a.startswith("-"):
+            return False
+        if not _is_allowed_read_path(args[i]):
+            return False
+        i += 1
+    return True
+
+
+def _is_git_write_commit(args: list[Token]) -> bool:
+    """git commit [-m msg]... [-a]; never --amend/--allow-empty/... beyond the set."""
+    if not args:
+        return False
+    i = 0
+    saw_message = False
+    while i < len(args):
+        a = args[i].text
+        if a in ("-m", "--message"):
+            # the next token must be a quoted-or-plain message, never a flag
+            if i + 1 >= len(args):
+                return False
+            if args[i + 1].text.startswith("-") and args[i + 1].quoted == "":
+                return False
+            saw_message = True
+            i += 2
+            continue
+        if a.startswith("--message="):
+            saw_message = True
+            i += 1
+            continue
+        if a in _GIT_COMMIT_OK_FLAGS:
+            if a in ("-a", "--all"):
+                i += 1
+                continue
+            return False
+        if a.startswith("-"):
+            return False
+        # a bare path argument to commit is not part of the narrow form
+        return False
+    return saw_message
+
+
+def _is_git_write_push(args: list[Token]) -> bool:
+    """git push [<remote>] <branch>; no flags, no refspecs, no force/delete."""
+    if not args or len(args) > 2:
+        return False
+    for tok in args:
+        if tok.text.startswith("-"):
+            return False  # --force, -f, --delete, --tags, -u, ... all rejected
+    if len(args) == 1:
+        return bool(_GIT_WRITE_BRANCH_RE.fullmatch(args[0].text))
+    remote, branch = args[0].text, args[1].text
+    if not (_GIT_WRITE_REMOTE_RE.fullmatch(remote) and _GIT_WRITE_BRANCH_RE.fullmatch(branch)):
+        return False
+    # a refspec (src:dst) is never a plain branch name
+    return ":" not in branch and ":" not in remote
+
+
+def _validate_git_write_segment(seg: list[Token]) -> bool:
+    if not seg:
+        return False
+    while len(seg) > 1 and seg[-1].text in _SAFE_STDERR_REDIRECTS and seg[-1].quoted == "":
+        seg = seg[:-1]
+    if any(t.text in _SAFE_STDERR_REDIRECTS and t.quoted == "" for t in seg):
+        return False
+    cmd_tok = seg[0]
+    if cmd_tok.quoted != "" or cmd_tok.text != "git":
+        return False
+    args = seg[1:]
+    i = 0
+    while i < len(args) and args[i].text.startswith("-"):
+        flag = args[i].text
+        if flag == "--no-pager":
+            i += 1
+        elif flag == "-C":
+            if i + 1 >= len(args) or not _is_safe_workspace_dir(args[i + 1].text):
+                return False
+            i += 2
+        else:
+            return False  # -c, --git-dir, --work-tree, --exec-path, ...
+    if i >= len(args):
+        return False
+    subcmd, rest = args[i].text, args[i + 1 :]
+    if subcmd not in _GIT_WRITE_SUBCOMMANDS:
+        return False
+    if subcmd == "add":
+        return _is_git_write_add(rest)
+    if subcmd == "commit":
+        return _is_git_write_commit(rest)
+    return _is_git_write_push(rest)
+
+
+def bash_git_write_command(command: str) -> bool:
+    """True iff every segment is the narrow, deterministic git-write form.
+
+    Independent of the read-only validator (a write is never read-only) and of
+    the typed-tool table.  Used by ``_prepare_bash`` to emit the
+    ``bash:git_write`` approval label; an unparseable command returns False and
+    keeps the plain ``bash`` label (fail-closed).
+    """
+    segments = _split_segments(command)
+    if segments is None:
+        return False
+    return all(_validate_git_write_segment(seg) for seg in segments)
+
+
+_STORAGE_PREFIXES = (
+    "/workspace",
+    "/data",
+    "/tmp",
+    "/run/turnstone",
+    # read-only system paths the deployment legitimately uses
+    "/dev/null",
+    "/usr/",
+    "/bin/",
+    "/etc/ssl/",
+    "/etc/passwd",
+    "/proc/self",
+    "/var/fpdb/",
+)
+
+
+def bash_references_outside_workspace(command: str) -> bool:
+    """True iff the command lexically names an absolute path outside the pod's own storage.
+
+    The pod mounts only /workspace, /data, /tmp, /run/turnstone* and the read
+    system; an absolute path anywhere else (e.g. an operator workstation path
+    like /home/<user>/...) cannot exist there, so a run that reaches for one
+    should be denied deterministically instead of waiting on a human card.
+    Deliberately lexical and permissive (like ``bash_typed_tool_command``): a
+    false positive only costs a deterministic deny, never an approval.
+    Relative paths, ``~`` and env vars are NOT matched (they resolve inside
+    the workspace or are handled by the read-only validator).
+    """
+    for match in re.finditer(r"(?<![\w./-])/[A-Za-z0-9._~@%+=:,][A-Za-z0-9._~@%+=:/,-]*", command):
+        path = match.group(0)
+        if any(
+            path == p or path.startswith(p if p.endswith("/") else p + "/")
+            for p in _STORAGE_PREFIXES
+        ):
+            continue
+        # anything under /run or /var/run is pod runtime/config territory
+        # (kubeconfigs, secrets) — never "a path that cannot exist", so it is
+        # not this label's business; the read-only validator already gates it.
+        if path.startswith(("/run/", "/run", "/var/run/")):
+            continue
+        return True
+    return False
