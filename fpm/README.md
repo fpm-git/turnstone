@@ -161,6 +161,30 @@ merge; these commits sit on top of it):
     (+ `tests/test_judge_heuristic.py` boundary, `tests/test_policy_contract.py`
     row). Note: the fixture test that asserted `cat /tmp/file.txt` was NOT
     read-only was updated - `/tmp` is a pod root.
+- **Approval-label classifier follow-up (2026-12-31)**: the first live runs of
+  the dcb4313c image exposed four more false positives/misses, fixed in the
+  same module:
+  - `bash_references_outside_workspace` skipped nothing quoted. A sed address
+    range in single quotes (`sed -n '/^  storage:/,/^  [a-z]/p' file`) matched
+    as the paths `/,/` and `/p` and three legitimate reads were denied on
+    turnstone-server-1. The scan now skips `'...'` spans (single-quoted text is
+    literal to the shell); unquoted, double-quoted and `$(...)` text is still
+    scanned. A `--set 'loki.../etc/loki/rules/fake'` helm value was also denied
+    for the same reason.
+  - the strict lexer refused a `\"` inside a double-quoted word, so Go
+    struct-tag grep patterns (`"yaml:\"storage\""`) raised a card. POSIX: a
+    backslash before `"` inside double quotes is a literal `"` and does not
+    close the span; accepted verbatim. `$`, `` ` ``, `\` and newline stay
+    refused.
+  - `_shell_words` treats backslash-newline as a shell line continuation and
+    the `--set`/`--set-string` value is exempt from the sensitive-path check
+    (chart data, not a file helm reads; `-f`/`--values`/`--set-file` still
+    refuse a sensitive path). Also fixed the two-token `--flag value` form to
+    consume its value token.
+  - Measured on server-1's 16 bash cards: 6 (the grep forms) -> `read_only`,
+    the multi-line `helm template` with `--set` -> `helm_read`, 3 denials
+    fixed. The rest genuinely gate (git clone, repo scripts, python, `git
+    checkout -b`, `git commit -F .git/... && git push -u`).
 - **Slack @mentions and alert channels** (`turnstone/channels/slack/bot.py`,
   `config.py`, `channels/cli.py`; tests in `tests/test_channel_slack.py`):
   - an @mention in an allowed channel (`<@BOTID>` in a `message.channels`
