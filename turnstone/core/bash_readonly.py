@@ -113,14 +113,33 @@ def tokenize_strict_posix(cmd: str) -> list[Token] | None:
                 seen_double = True
                 j = i + 1
                 while j < n and cmd[j] != '"':
-                    if cmd[j] in ("$", "`", "\\", "!"):
+                    if cmd[j] in ("$", "`", "!"):
                         return None
+                    if cmd[j] == "\\":
+                        # POSIX: inside double quotes a backslash is only special
+                        # before $, `, ", \ and newline. Any other sequence (e.g.
+                        # the grep BRE alternation ``\|``) is two literal chars,
+                        # so it is passed through verbatim. The special cases are
+                        # refused rather than interpreted (fail closed).
+                        nxt = cmd[j + 1] if j + 1 < n else ""
+                        if nxt in ("", "$", "`", '"', "\\", "\n", "\r"):
+                            return None
+                        j += 2
+                        continue
                     j += 1
                 if j >= n:
                     return None
                 buf.append(cmd[i + 1 : j])
                 i = j + 1
             else:
+                # ``\(`` / ``\)`` are the only escapes accepted: find's grouping
+                # parens, which the shell passes through as literal arguments
+                # (not a subshell). Bare ``(``/``)`` stay refused.
+                if ch == "\\" and i + 1 < n and cmd[i + 1] in ("(", ")"):
+                    buf.append(cmd[i + 1])
+                    seen_unquoted = True
+                    i += 2
+                    continue
                 if ch in ("$", "`", "(", ")", "{", "}", "<", ">", "&", "\\", "#"):
                     return None
                 # Block tilde expansion (~ at start or after =/:) while allowing git HEAD~3
@@ -163,27 +182,49 @@ def _is_safe_workspace_dir(path: str) -> bool:
         return False
     if any(c in path for c in ("*", "?", "[")):
         return False
+    return _is_read_root(path)
+
+
+def _is_inside_workspace(path: str) -> bool:
+    """Strict /workspace containment, for the git-write label.
+
+    ``cd`` in a read-only command may enter any pod storage root, but a git
+    write must not be auto-approved from /tmp or /data: those are scratch, and
+    a repo placed there is not the workspace checkout the operator reviews.
+    """
     return path == "/workspace" or path.startswith("/workspace/")
 
 
-def _is_allowed_read_path(tok: Token) -> bool:
-    """Restrict filesystem path arguments to /workspace or relative paths inside it.
+# The directories the pod actually mounts and can read without a credential:
+# its own workspace volume, the shared data volume, and the pod's /tmp
+# scratch (an emptyDir, NOT a host path).  A strict ``read_only`` command may
+# name any of them; every other absolute path is still refused.
+_READ_ROOTS = ("/workspace", "/data", "/tmp")
 
-    Blocks absolute paths outside /workspace (preventing glob smuggling such as
-    /r*n/turnstone-s*/*), dot-segment globs (.g*t, .e*), .., .git, and secrets.
+
+def _is_read_root(path: str) -> bool:
+    return any(path == root or path.startswith(root + "/") for root in _READ_ROOTS)
+
+
+def _is_allowed_read_path(tok: Token) -> bool:
+    """Restrict filesystem path arguments to the pod's own storage roots.
+
+    Blocks absolute paths outside /workspace, /data and /tmp (preventing glob
+    smuggling such as /r*n/turnstone-s*/*), dot-segment globs (.g*t, .e*), ..,
+    .git, and secrets.
     """
     arg = tok.text
     if not arg or _is_sensitive_path(arg):
         return False
-    if arg.startswith("/") and not (arg == "/workspace" or arg.startswith("/workspace/")):
+    if arg.startswith("/") and not _is_read_root(arg):
         return False
-    return not (
-        tok.quoted == ""
-        and any(c in arg for c in ("*", "?", "["))
-        and (
-            not arg.startswith("/workspace/") or any(seg.startswith(".") for seg in arg.split("/"))
-        )
-    )
+    if tok.quoted == "" and any(c in arg for c in ("*", "?", "[")):
+        # A relative glob (``configs/loki/*.yaml``) is the workspace-relative
+        # form of an allowed absolute glob (``/workspace/configs/.../*.yaml``),
+        # so accept it as long as no segment can match a dotfile (``.g*t``,
+        # ``.git``) - the same rule the absolute form already enforces.
+        return not any(seg.startswith(".") for seg in arg.split("/"))
+    return True
 
 
 def _is_safe_kubectl_output(val: str) -> bool:
@@ -314,6 +355,28 @@ def _validate_kubectl(args: list[Token]) -> bool:
     return True
 
 
+_GIT_IDENTITY_CONFIG_KEYS = frozenset({"user.name", "user.email"})
+_GIT_IDENTITY_VALUE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .@_+<>-]*$")
+
+
+def _is_identity_config(arg: str) -> bool:
+    """True iff ``arg`` is ``user.name=<safe value>`` or ``user.email=<safe value>``.
+
+    Only these two keys may be set with ``git -c`` in a read-only command: they
+    carry a committer name/address and nothing else, whereas every other key
+    (core.fsmonitor, alias.*, diff.external, core.editor, ...) can run a
+    program.  The value is restricted to an address/name charset so no shell or
+    git syntax can ride along.
+    """
+    key, sep, value = arg.partition("=")
+    return (
+        sep == "="
+        and key in _GIT_IDENTITY_CONFIG_KEYS
+        and bool(_GIT_IDENTITY_VALUE_RE.fullmatch(value))
+        and len(value) <= 128
+    )
+
+
 def _validate_git(args: list[Token]) -> bool:
     if not args:
         return False
@@ -326,8 +389,13 @@ def _validate_git(args: list[Token]) -> bool:
             if i + 1 >= len(args) or not _is_safe_workspace_dir(args[i + 1].text):
                 return False
             i += 2
+        elif flag == "-c" and i + 1 < len(args) and _is_identity_config(args[i + 1].text):
+            # identity config only: a commit needs user.name/user.email when the
+            # pod has no global git config.  Every other -c key (core.fsmonitor,
+            # alias.*, diff.external, ...) stays refused - those execute code.
+            i += 2
         else:
-            # Blocks -c, --config-env, --git-dir, --work-tree, --exec-path
+            # Blocks -c (except identity), --config-env, --git-dir, --work-tree, --exec-path
             return False
     if i >= len(args):
         return False
@@ -475,6 +543,21 @@ def _validate_git(args: list[Token]) -> bool:
         return [t.text for t in rest] in ([], ["-v"], ["--verbose"])
     if subcmd == "tag":
         return [t.text for t in rest] in ([], ["-l"], ["--list"])
+    if subcmd == "stash":
+        # ``git stash list`` only reads; push/pop/apply/drop are writes
+        return [t.text for t in rest] in (["list"], ["list", "--oneline"])
+    if subcmd == "fetch":
+        # a remote-name fetch: writes refs locally, reads only from the remote
+        # the repo is already configured with (no URL argument, no refspec
+        # beyond a plain branch name, no options that exec a program)
+        if not rest or len(rest) > 2:
+            return False
+        for tok in rest:
+            if tok.text.startswith("-"):
+                return False  # --upload-pack, --depth, --all, --prune, ...
+        if not _GIT_WRITE_REMOTE_RE.fullmatch(rest[0].text):
+            return False
+        return len(rest) == 1 or bool(_GIT_WRITE_BRANCH_RE.fullmatch(rest[1].text))
     return False
 
 
@@ -526,8 +609,32 @@ def _validate_jq(args: list[Token]) -> bool:
 
 
 def _validate_find(args: list[Token]) -> bool:
-    ok_bool = {"-print", "-print0", "-not", "!", "-a", "-and", "-o", "-or"}
-    ok_val = {"-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth"}
+    ok_bool = {
+        "-print",
+        "-print0",
+        "-not",
+        "!",
+        "-a",
+        "-and",
+        "-o",
+        "-or",
+        "-prune",  # -prune only skips a path, it never writes
+    }
+    ok_val = {
+        "-name",
+        "-iname",
+        "-path",
+        "-ipath",
+        "-type",
+        "-maxdepth",
+        "-mindepth",
+        "-newer",
+        "-newermt",
+        "-mmin",
+        "-mtime",
+        "-size",
+        "-regex",
+    }
     i = 0
     while i < len(args):
         tok = args[i]
@@ -540,7 +647,8 @@ def _validate_find(args: list[Token]) -> bool:
                     return False
                 i += 2
             else:
-                # Blocks -exec, -execdir, -ok, -okdir, -delete, -fprintf, -fprint, -fls
+                # Blocks -exec, -execdir, -ok, -okdir, -delete, -fprintf, -fprint, -fls,
+                # -fprint0, -fprintf, -execdir, -okdir, -ls
                 return False
         else:
             if not _is_allowed_read_path(tok):
@@ -672,6 +780,9 @@ def _validate_rg_or_grep(cmd_name: str, args: list[Token]) -> bool:
         if not after_dd and a.startswith("-"):
             if a in ok_bool or (cmd_name == "grep" and re.fullmatch(r"-[inlcFvEwrRqshHo]+", a)):
                 i += 1
+            elif cmd_name == "grep" and re.fullmatch(r"-[inlcFvEwrRqshHo]*[ABCm]\d+", a):
+                # combined short flag with an attached count: grep -A5 / -nB2 / -C3
+                i += 1
             elif "=" in a:
                 fl, val = a.split("=", 1)
                 if fl not in ok_val or _is_sensitive_path(val):
@@ -743,6 +854,9 @@ _SIMPLE_READ_CMDS: dict[str, tuple[set[str], set[str]]] = {
     "df": ({"-h", "-T", "-P"}, set()),
     "basename": (set(), set()),
     "dirname": (set(), set()),
+    "md5sum": (set(), set()),
+    "sha1sum": (set(), set()),
+    "sha256sum": (set(), set()),
 }
 
 
@@ -802,12 +916,23 @@ def _validate_segment(seg: list[Token]) -> bool:
         return len(args) == 1 and _is_safe_workspace_dir(args[0].text)
     if name in ("pwd", "whoami", "true"):
         return len(args) == 0
+    if name == "sleep":
+        # a literal wait (poll loops): no side effect, no argument injection
+        return len(args) == 1 and bool(re.fullmatch(r"\d+(\.\d+)?", args[0].text))
     if name == "date":
         return all(
             (a.text in ("-u", "--utc", "-I", "--iso-8601") or a.text.startswith("+")) for a in args
         )
     if name == "which":
         return len(args) >= 1 and all(re.fullmatch(r"[A-Za-z0-9._-]+", a.text) for a in args)
+    if name == "command":
+        # ONLY the lookup form (``command -v``/``-V``): ``command ls`` would
+        # execute its argument and is never read-only.
+        return (
+            len(args) >= 2
+            and args[0].text in ("-v", "-V")
+            and all(re.fullmatch(r"[A-Za-z0-9._-]+", a.text) for a in args[1:])
+        )
     if name == "echo":
         return all(not _is_sensitive_path(a.text) for a in args)
     if name == "kubectl":
@@ -972,7 +1097,12 @@ def _is_git_write_add(args: list[Token]) -> bool:
             continue
         if a.startswith("-"):
             return False
-        if not _is_allowed_read_path(args[i]):
+        # git add paths stay inside /workspace: the read-only roots /tmp and
+        # /data exist for scratch reads, not for staging files into the repo.
+        # A relative path is resolved against the (workspace) cwd, as before.
+        if _is_sensitive_path(a):
+            return False
+        if a.startswith("/") and not _is_inside_workspace(a):
             return False
         i += 1
     return True
@@ -998,6 +1128,15 @@ def _is_git_write_commit(args: list[Token]) -> bool:
         if a.startswith("--message="):
             saw_message = True
             i += 1
+            continue
+        if a in ("-F", "--file"):
+            # a commit message read from a file: only a workspace file (the
+            # git dir is refused by the sensitive-path rule, so ``-F
+            # .git/COMMIT_MSG_TMP`` is not part of the narrow form)
+            if i + 1 >= len(args) or not _is_allowed_read_path(args[i + 1]):
+                return False
+            saw_message = True
+            i += 2
             continue
         if a in _GIT_COMMIT_OK_FLAGS:
             if a in ("-a", "--all"):
@@ -1035,6 +1174,13 @@ def _validate_git_write_segment(seg: list[Token]) -> bool:
     if any(t.text in _SAFE_STDERR_REDIRECTS and t.quoted == "" for t in seg):
         return False
     cmd_tok = seg[0]
+    if cmd_tok.quoted == "" and cmd_tok.text == "cd":
+        # a leading ``cd /workspace/<repo>`` is a directory change, not a write
+        return (
+            len(seg) == 2
+            and not _is_sensitive_path(seg[1].text)
+            and _is_inside_workspace(seg[1].text)
+        )
     if cmd_tok.quoted != "" or cmd_tok.text != "git":
         return False
     args = seg[1:]
@@ -1044,11 +1190,15 @@ def _validate_git_write_segment(seg: list[Token]) -> bool:
         if flag == "--no-pager":
             i += 1
         elif flag == "-C":
-            if i + 1 >= len(args) or not _is_safe_workspace_dir(args[i + 1].text):
+            if i + 1 >= len(args) or not _is_inside_workspace(args[i + 1].text):
                 return False
             i += 2
+        elif flag == "-c" and i + 1 < len(args) and _is_identity_config(args[i + 1].text):
+            # the agent sets committer identity inline when the pod has no
+            # global git config; any other -c key stays refused
+            i += 2
         else:
-            return False  # -c, --git-dir, --work-tree, --exec-path, ...
+            return False  # -c (non-identity), --git-dir, --work-tree, --exec-path, ...
     if i >= len(args):
         return False
     subcmd, rest = args[i].text, args[i + 1 :]
@@ -1214,14 +1364,166 @@ _KUBECTL_WRITE_FLAG_TOKENS = (
 )
 
 
-def _kubectl_segments(command: str) -> list[list[str]]:
-    """Whitespace-split segments of a command, for the lexical kubectl check."""
-    out: list[list[str]] = []
-    for line in re.split(r"[\n\r]|&&|\|\||[|;]", command):
-        words = line.strip().split()
+def _shell_words(command: str) -> tuple[list[list[tuple[str, bool]]], list[str]]:
+    """Quote-aware word split of a command, per shell segment.
+
+    Returns ``(segments, redirections)``: each segment is a list of
+    ``(word, is_quoted)`` pairs, and ``redirections`` is the list of redirection
+    operators the command contains (``>``, ``2>``, ``>>``, ``<``, ...).
+    A quoted word is DATA
+    (an argument), never a command: a ``grep -E \'nodeplugin|NAME\'`` or an
+    ``echo "=== start times ==="`` must not be read as a program or as a
+    mutating subcommand. Unquoted words are what the shell actually runs.
+
+    Deliberately simple: it splits on whitespace and the shell separators,
+    tracking single and double quotes (with backslash escapes inside double
+    quotes) so a separator inside a quoted string does not split. It does NOT
+    evaluate variables, substitutions or heredocs — those tokens are simply
+    unquoted words, and the caller treats every unquoted word with the same
+    suspicion a plain split would.
+    """
+    segments: list[list[tuple[str, bool]]] = []
+    words: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    quoted = False  # the current word contained a quoted portion
+    redirections: list[str] = []
+    i, n = 0, len(command)
+
+    def flush_word() -> None:
+        nonlocal buf, quoted
+        if buf or quoted:
+            words.append(("".join(buf), quoted))
+        buf = []
+        quoted = False
+
+    def flush_segment() -> None:
+        nonlocal words
+        flush_word()
         if words:
-            out.append(words)
-    return out
+            segments.append(words)
+        words = []
+
+    while i < n:
+        ch = command[i]
+        if ch in (" ", "\t"):
+            flush_word()
+            i += 1
+            continue
+        if ch in ("\n", "\r", ";", "|", "&"):
+            # every separator ends a segment; a doubled one (``&&``, ``||``)
+            # is a single operator, so consume both characters
+            flush_segment()
+            i += 2 if i + 1 < n and command[i + 1] == ch else 1
+            continue
+        if ch in (">", "<"):
+            # a redirection is metadata, not a program: consume the operator
+            # (including ``2>``, ``2>&1``, ``>>``, ``&>``) and the target word
+            # so neither becomes a bogus segment.  The caller decides whether a
+            # command may redirect at all: the operator is recorded in
+            # ``redirections`` so a companion can accept only the safe stderr
+            # forms (``2>/dev/null``, ``2>&1``), as the strict validator does.
+            fd = ""
+            if buf and buf[-1].isdigit():
+                fd = buf.pop()  # the fd number belongs to the redirection
+            flush_word()
+            op = fd + ch
+            i += 1
+            if i < n and command[i] in (">", "<", "&"):
+                op += command[i]
+                i += 1
+            while i < n and command[i] in (" ", "\t"):
+                i += 1
+            # consume the target word (quoted or bare)
+            target_start = i
+            if i < n and command[i] in ("'", '"'):
+                quote = command[i]
+                i += 1
+                while i < n and command[i] != quote:
+                    i += 1
+                i += 1
+            else:
+                while i < n and command[i] not in (" ", "\t", "\n", "\r", ";", "|"):
+                    i += 1
+            if i == target_start:
+                i += 1
+            # record the whole redirection (operator + target) so the caller
+            # can match the safe stderr forms ``2>&1`` / ``2>/dev/null``
+            redirections.append(op + command[target_start:i])
+            continue
+        if ch == "'":
+            quoted = True
+            j = command.find("'", i + 1)
+            if j == -1:
+                buf.append(command[i + 1 :])
+                i = n
+                break
+            buf.append(command[i + 1 : j])
+            i = j + 1
+            continue
+        if ch == '"':
+            quoted = True
+            j = i + 1
+            while j < n and command[j] != '"':
+                if command[j] == "\\" and j + 1 < n:
+                    buf.append(command[j + 1])
+                    j += 2
+                    continue
+                buf.append(command[j])
+                j += 1
+            i = j + 1 if j < n else n
+            continue
+        buf.append(ch)
+        i += 1
+
+    flush_segment()
+    return segments, redirections
+
+
+def _only_safe_stderr_redirections(redirections: list[str]) -> bool:
+    """True iff every redirection is one the strict validator also accepts.
+
+    Only ``2>&1`` and ``2>/dev/null`` are allowed in a read-only command: any
+    other operator (``>``, ``>>``, ``<``, ``3>``) can write or read through the
+    shell, which the lexical companions must not auto-approve.
+    """
+    return all(op in _SAFE_STDERR_REDIRECTS for op in redirections)
+
+
+_KUBECTL_FILTER_PROGRAMS = frozenset(
+    {
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "tr",
+        "cut",
+        "head",
+        "tail",
+        "sort",
+        "uniq",
+        "wc",
+        "awk",
+        "sed",
+        "jq",
+        "column",
+        "cat",
+        "echo",
+        "true",
+        "getent",
+        "nslookup",
+        "dig",
+        "host",
+        "ping",
+        "cd",
+        "ls",
+        "rev",
+        "paste",
+        "nl",
+        "fold",
+        "fmt",
+        "tac",
+    }
+)
 
 
 def bash_kubectl_read_command(command: str) -> bool:
@@ -1232,27 +1534,43 @@ def bash_kubectl_read_command(command: str) -> bool:
     auto-approve read-only kubectl without weakening ``is_safe_read_only_bash``.
     A command that names no kubectl, or that contains any mutating subcommand
     or credential-leaking flag, returns False and keeps its existing label.
+
+    The check is quote-aware: only the UNQUOTED words are programs or flags.
+    A quoted argument (``grep -E \'nodeplugin|NAME\'``, ``echo "=== start ==="``)
+    is data and must not be mistaken for a mutating subcommand or a program.
     """
     if "kubectl" not in command:
         return False
-    segments = _kubectl_segments(command)
+    segments, redirections = _shell_words(command)
     if not segments:
+        return False
+    if not _only_safe_stderr_redirections(redirections):
         return False
     saw_kubectl = False
     for words in segments:
-        lowered = [w.lower() for w in words]
-        # any mutating subcommand or dangerous flag anywhere disqualifies
+        # The segment's *unquoted* words are what the shell will run. Every
+        # unquoted word is also checked against the mutating-subcommand and
+        # dangerous-flag sets (a flag is never quoted in practice; a quoted one
+        # is data, so it cannot change cluster state).
+        unquoted = [w for w, is_quoted in words if not is_quoted]
+        lowered = [w.lower() for w in unquoted]
         for word in lowered:
             base = word.lstrip("-")
             if base in _KUBECTL_WRITE_TOKENS:
                 return False
+        # The dangerous-flag check covers QUOTED words as well: a quoted value
+        # is still an argument kubectl acts on, and ``-o
+        # "go-template-file=/run/turnstone-secrets/x"`` reads a credential no
+        # matter how it is quoted.
+        all_words = [w.lower() for w, _ in words]
         for flag in _KUBECTL_WRITE_FLAG_TOKENS:
-            if any(flag in w for w in lowered):
+            if any(flag in w for w in all_words):
                 return False
-        # a segment counts as a kubectl invocation when kubectl is its first
-        # word, or it is a continuation of a variable-assigned kubectl call
-        # (``$K ...``): accept a leading ``$``/variable word as "same command"
-        first = words[0]
+        if not unquoted:
+            # a segment of quoted data only (``"..."`` continuation): carry no
+            # program, nothing to validate
+            continue
+        first = unquoted[0]
         if first == "kubectl" or first.startswith("$"):
             saw_kubectl = True
             continue
@@ -1261,36 +1579,157 @@ def bash_kubectl_read_command(command: str) -> bool:
             saw_kubectl = True
             continue
         # a pipe/filter segment (grep, tr, head, ...) is fine; anything else
-        # that is not a known read filter disqualifies the command.  Quote-only
-        # fragments (an empty ``""`` left by splitting on a quoted delimiter)
-        # carry no program and are ignored.
-        first = first.strip("'\"")
-        if not first:
-            continue
-        if first not in (
-            "grep",
-            "egrep",
-            "fgrep",
-            "rg",
-            "tr",
-            "cut",
-            "head",
-            "tail",
-            "sort",
-            "uniq",
-            "wc",
-            "awk",
-            "sed",
-            "jq",
-            "column",
-            "cat",
-            "echo",
-            "true",
-            "getent",
-            "nslookup",
-            "dig",
-            "host",
-            "ping",
-        ):
+        # that is not a known read filter disqualifies the command.
+        if first not in _KUBECTL_FILTER_PROGRAMS:
             return False
     return saw_kubectl
+
+
+# ---------------------------------------------------------------------------
+# Read-only helm label
+#
+# ``helm template`` / ``helm lint`` / ``helm version`` render or read charts
+# from the local filesystem: no cluster call, no write, no program executed.
+# They are not ``bash:read_only`` (the strict lexer refuses ``--set
+# key={...}`` and the CLI is not in the closed allowlist), so a plain chart
+# render raised a human card on every verification pass.  This companion label
+# lets one admin policy row auto-approve exactly the local render/read verbs.
+#
+# Deliberately narrow: the render subcommands only, and a closed flag set.
+# Anything that talks to a cluster (``--dry-run=server``, ``--kubeconfig``,
+# ``--kube-context``), writes (``--output-dir``, ``--untar``, ``--repo``) or
+# executes a program (``--post-renderer``) disqualifies the command and it
+# keeps the plain ``bash`` card.
+# ---------------------------------------------------------------------------
+
+_HELM_READ_SUBCOMMANDS = frozenset({"template", "lint", "version", "show", "dependency"})
+_HELM_READ_BOOL_FLAGS = frozenset(
+    {
+        "--skip-tests",
+        "--include-crds",
+        "--no-hooks",
+        "--devel",
+        "--short",
+        "--namespace-default",
+        "--with-subcharts",
+        "--skip-schema-validation",
+    }
+)
+_HELM_READ_VAL_FLAGS = frozenset(
+    {
+        "-f",
+        "--values",
+        "--set",
+        "--set-string",
+        "--set-file",
+        "--show-only",
+        "-n",
+        "--namespace",
+        "--version",
+        "--kube-version",
+        "-s",
+        "--strict",
+    }
+)
+_HELM_WRITE_OR_EXEC_FLAGS = (
+    "--post-renderer",
+    "--output-dir",
+    "untar",
+    "--repo",
+    "--kubeconfig",
+    "--kube-context",
+    "--kube-apiserver",
+    "--dry-run",
+    "--wait",
+    "--atomic",
+    "--install",
+    "--upgrade",
+    "--force",
+    "--dependency-update",
+    "--create-namespace",
+    "--ca-file",
+    "--key-file",
+    "--cert-file",
+    "--username",
+    "--password",
+    "--generate-name",
+    "--name-template",
+    "--reuse-values",
+    "--reset-values",
+    "--reset-then-reuse-values",
+)
+
+
+def bash_helm_read_command(command: str) -> bool:
+    """True iff every segment is a local read-only ``helm`` render/inspect.
+
+    Independent of the strict lexer (which refuses ``{{ }}`` in chart
+    arguments): a chart render is a local read, so it gets its own label
+    instead of the generic ``bash`` approval card.  Any cluster contact,
+    write or program-executing flag returns False (fail closed).
+    """
+    if "helm" not in command:
+        return False
+    raw_segments, redirections = _shell_words(command)
+    if not raw_segments:
+        return False
+    if not _only_safe_stderr_redirections(redirections):
+        return False
+    saw_helm = False
+    for raw in raw_segments:
+        words = [w for w, _is_quoted in raw]
+        if not words:
+            return False
+        # a ``cd <workspace>`` prefix is part of the render invocation
+        if words[0] == "cd":
+            if len(words) != 2 or not _is_safe_workspace_dir(words[1]):
+                return False
+            continue
+        lowered = [w.lower() for w in words]
+        for bad in _HELM_WRITE_OR_EXEC_FLAGS:
+            if any(bad in w for w in lowered):
+                return False
+        if words[0] == "helm":
+            saw_helm = True
+            if len(words) < 2:
+                return False
+            sub = words[1]
+            if sub == "dependency":
+                # ``helm dependency list`` reads; build/update write
+                if len(words) < 3 or words[2] != "list":
+                    return False
+            elif sub not in _HELM_READ_SUBCOMMANDS:
+                return False
+            i = 2
+            while i < len(words):
+                tok = words[i]
+                if tok.startswith("-"):
+                    if tok in _HELM_READ_BOOL_FLAGS:
+                        i += 1
+                        continue
+                    flag, sep, val = tok.partition("=")
+                    if flag in _HELM_READ_VAL_FLAGS:
+                        if sep and _is_sensitive_path(val):
+                            return False
+                        i += 1
+                        continue
+                    if tok in _HELM_READ_VAL_FLAGS:
+                        if i + 1 >= len(words) or _is_sensitive_path(words[i + 1]):
+                            return False
+                        i += 2
+                        continue
+                    return False
+                # positional: a chart path/reference or release name.  A chart
+                # path must stay inside the pod's storage roots (a bare name and
+                # ``./subdir`` resolve against the workspace cwd).
+                if tok.startswith("/") and not _is_read_root(tok):
+                    return False
+                if _is_sensitive_path(tok):
+                    return False
+                i += 1
+            continue
+        # a pipe into a known read filter is fine (``helm template ... | grep``)
+        if words[0] in _KUBECTL_FILTER_PROGRAMS:
+            continue
+        return False
+    return saw_helm

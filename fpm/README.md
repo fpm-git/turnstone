@@ -114,6 +114,53 @@ merge; these commits sit on top of it):
   `fpm/bin/git` wrappers (which read a PAT from `/run/turnstone-github/token`
   and injected a `gh auth git-credential` helper) are REMOVED: do not
   reintroduce them during an upstream merge.
+- **Approval-label classifier hardening (2026-12-30)**: 49 bash approval cards
+  in 24h of production traffic were traced to classifier false negatives (not
+  intended boundaries). Fixed in `turnstone/core/bash_readonly.py`:
+  - `bash:read_only` (`is_safe_read_only_bash`) now accepts the common read
+    forms that used to fall to the generic card: pod storage roots `/tmp` and
+    `/data` (not just `/workspace`) for path arguments; `find` with
+    `-mmin`/`-newer`/`-prune`/`-size`/`-regex` and `\( \)` grouping (the
+    lexer accepts only `\(`/`\)` escapes and still refuses bare `(`/`)`);
+    combined grep short flags with an attached count (`-A5`, `-nB2`);
+    `md5sum`/`sha1sum`/`sha256sum`; `command -v`/`-V` (NOT bare `command`,
+    which executes); `sleep <N>`; `git stash list`; `git fetch <remote>
+    [<branch>]` (remote-name only - no URL, no options); identity `git -c
+    user.name/user.email` (any other `-c` key still refused); and a quoted
+    BRE alternation `"a\|b"` inside double quotes (POSIX: a backslash before
+    anything but `$`, `` ` ``, `"`, `\` is literal).
+  - a relative glob without a dot segment (`configs/loki/*.yaml`) is the workspace-relative form of the already-allowed absolute glob (`/workspace/...`); dot-segment globs (`.g*t`) and absolute globs stay refused.
+  - `bash:kubectl_read` (`bash_kubectl_read_command`) is now quote-aware: the
+    word split tracks quotes, so a quoted argument (`grep -E 'nodeplugin|NAME'`,
+    `echo "=== start ==="`) is data, not a program or a mutating subcommand,
+    and a redirection (`2>&1`, `> file`) is not a segment. The
+    dangerous-flag check still covers quoted words (a quoted `-o
+    go-template-file=...` still reads a credential). Redirections are now
+    separately checked: only `2>&1` and `2>/dev/null` are accepted (any
+    other operator, e.g. `> /etc/x`, keeps the plain bash card) - this
+    also closes a pre-existing hole where `kubectl get pods && echo hi >
+    /etc/x` auto-approved.
+  - `bash:git_write` (`bash_git_write_command`) accepts a leading
+    `cd /workspace/...` segment, identity `-c`, and `commit -F <workspace
+    file>`; `cd /tmp`/`git -C /tmp`/`git add /tmp/...` stay refused (a write
+    must be from the workspace checkout), as does `git push -u`.
+  - new `bash:helm_read` label (`bash_helm_read_command`): quote-aware
+    `helm template`/`lint`/`version`/`show`/`dependency list` with a closed
+    flag set; any cluster-contact/write/exec flag
+    (`--post-renderer`, `--output-dir`, `--untar`, `--repo`, `--kubeconfig`,
+    `--dry-run`, `--install`/`--upgrade`, `--values` on a sensitive path) or
+    `helm install`/`pull`/`repo add`/`dependency build` keeps the plain bash
+    card. Added to `REQUIRED_POLICIES` (the `/ready` contract) with the
+    `allow-bash-helm-read` policy row in Floatplane-helm.
+  - Measured on the 49 production cards: 18 -> `bash:read_only`, 11 ->
+    `bash:kubectl_read`, 2 -> `bash:helm_read`; the 20 left all genuinely
+    gate (kubectl exec/port-forward, helm pull/repo, python, repo scripts,
+    chmod, `git push -u`, `git checkout -b`, a `git add && commit -F
+    .git/...` shape, a `for` loop).
+  - Tests: `tests/test_bash_readonly.py`, `tests/test_bash_git_write_label.py`
+    (+ `tests/test_judge_heuristic.py` boundary, `tests/test_policy_contract.py`
+    row). Note: the fixture test that asserted `cat /tmp/file.txt` was NOT
+    read-only was updated - `/tmp` is a pod root.
 - **Slack @mentions and alert channels** (`turnstone/channels/slack/bot.py`,
   `config.py`, `channels/cli.py`; tests in `tests/test_channel_slack.py`):
   - an @mention in an allowed channel (`<@BOTID>` in a `message.channels`

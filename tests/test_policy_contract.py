@@ -55,6 +55,13 @@ _BASE = [
         "enabled": True,
     },
     {
+        "name": "allow-bash-helm-read",
+        "tool_pattern": "bash:helm_read",
+        "action": "allow",
+        "priority": 105,
+        "enabled": True,
+    },
+    {
         "name": "ask-write-sensitive",
         "tool_pattern": "write_file:sensitive",
         "action": "ask",

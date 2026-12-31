@@ -292,15 +292,19 @@ class TestLowRules:
         assert "bash-read-only" in v.evidence[0]
 
     def test_bash_cat(self):
-        # The read-only predicate is the strict /workspace-scoped validator
-        # (bash_readonly.is_safe_read_only_bash) — a path outside /workspace is
-        # not a verified read-only read.
+        # The read-only predicate is the strict pod-storage-scoped validator
+        # (bash_readonly.is_safe_read_only_bash) — a path outside the pod's
+        # own roots (/workspace, /data, /tmp) is not a verified read-only read.
         v = evaluate_heuristic("bash", {"command": "cat /workspace/data/file.txt"}, "bash")
         _assert_verdict(v, risk_level="low", recommendation="approve")
 
     def test_bash_cat_outside_workspace_not_read_only(self):
+        # /tmp is a pod root (the agent's scratch dir), so reading it IS a
+        # verified read-only read; a path outside the pod still is not.
         v = evaluate_heuristic("bash", {"command": "cat /tmp/file.txt"}, "bash")
-        assert v.risk_level != "low"
+        _assert_verdict(v, risk_level="low", recommendation="approve")
+        outside = evaluate_heuristic("bash", {"command": "cat /etc/hosts"}, "bash")
+        assert outside.risk_level != "low"
 
     def test_bash_grep(self):
         v = evaluate_heuristic("bash", {"command": "grep -r 'TODO' src/"}, "bash")

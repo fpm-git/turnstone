@@ -40,6 +40,8 @@ REQUIRED_POLICIES: tuple[tuple[str, str], ...] = (
     # read-only kubectl (jsonpath/variable-chain forms the strict lexer
     # refuses) auto-approves; the mounted kubeconfigs are ai-agent-readonly
     ("bash:kubectl_read", "allow"),
+    # a local helm template/lint render auto-approves (no cluster call)
+    ("bash:helm_read", "allow"),
     # sensitive writes ask
     ("write_file:sensitive", "ask"),
 )

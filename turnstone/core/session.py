@@ -72,6 +72,7 @@ from turnstone.core.background_shells import (
 from turnstone.core.bash_readonly import (
     _is_sensitive_path,
     bash_git_write_command,
+    bash_helm_read_command,
     bash_kubectl_read_command,
     bash_references_outside_workspace,
     bash_typed_tool_command,
@@ -20644,6 +20645,10 @@ class ChatSession:
                 # braces, shell-variable chains): the mounted kubeconfigs are
                 # all ai-agent-readonly, so the admin policy auto-approves it
                 approval_label = "bash:kubectl_read"
+            elif bash_helm_read_command(command):
+                # local ``helm template``/``lint``/``version`` render: reads a
+                # chart from the filesystem, no cluster call, no write
+                approval_label = "bash:helm_read"
             elif bash_git_write_command(command):
                 # narrow deterministic git add/commit/push form; the admin
                 # policy allow-bash-git-write auto-approves exactly this subset

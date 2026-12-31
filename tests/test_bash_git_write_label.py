@@ -239,3 +239,146 @@ def test_prepare_bash_strict_read_only_still_wins_over_kubectl_read():
         assert p["approval_label"] == "bash:read_only"
     finally:
         s.close()
+
+
+# --- quote-aware kubectl_read + git_write extensions -------------------------
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # the false negatives that raised cards: quoted args are data, not programs
+        'kubectl --kubeconfig /run/turnstone-kubeconfigs/prod-van3.yaml -n ceph-csi-operator get pods -o wide --no-headers 2>/dev/null | grep -E "nodeplugin|NAME"',
+        'K="kubectl --kubeconfig /run/turnstone-kubeconfigs/prod-van3.yaml"\n    echo "=== start times ==="\n    $K -n ceph-csi-operator get pods --no-headers',
+        "cd /workspace && kubectl --kubeconfig /run/turnstone-kubeconfigs/prod-van3.yaml get pods | grep nodeplugin | head -5",
+        # redirections are not programs
+        "kubectl get pods 2>/dev/null | tail -5",
+    ],
+)
+def test_detects_kubectl_read_with_quoted_args(cmd: str) -> None:
+    assert bash_kubectl_read_command(cmd) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # an unquoted mutating subcommand still disqualifies
+        "kubectl delete pod web-0",
+        "cd /workspace && kubectl -n monitoring exec alertmanager-0 -- amtool status",
+        "kubectl get pods -o json | python3 -c 'print(1)'",
+        'kubectl get pods -o "go-template-file=/run/turnstone-secrets/x"',
+    ],
+)
+def test_kubectl_read_still_refuses_writes_and_programs(cmd: str) -> None:
+    assert bash_kubectl_read_command(cmd) is False
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cd /workspace/Floatplane-helm && git add x && git commit -m y",
+        "cd /workspace/Floatplane-helm && git push origin turnstone/x",
+        "cd /workspace/Floatplane-helm && git -c user.name=u -c user.email=u@e commit -m x",
+        "cd /workspace/Floatplane-helm && git commit -F /workspace/msg.txt",
+    ],
+)
+def test_detects_git_write_with_cd_and_identity(cmd: str) -> None:
+    assert bash_git_write_command(cmd) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cd /tmp && git push origin turnstone/x",  # git write must be in /workspace
+        "git -C /tmp push origin turnstone/x",
+        "cd /workspace/Floatplane-helm && git -c core.fsmonitor=sh commit -m x",
+        "git commit -F .git/COMMIT_MSG_TMP",  # .git is sensitive
+        "git add /tmp/x",  # staging from a scratch root is not the repo
+        "git push -u origin turnstone/x",
+    ],
+)
+def test_rejects_git_write_extensions_outside_the_narrow_form(cmd: str) -> None:
+    assert bash_git_write_command(cmd) is False
+
+
+# --- bash:helm_read ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "helm template test ./chart",
+        "helm template test ./chart -f /tmp/values.yaml --show-only templates/driver.yaml",
+        "cd /tmp/chart && helm template test ./chart -f /tmp/values.yaml | grep -c x",
+        "helm lint ./chart",
+        "helm version --short",
+        "helm dependency list ./chart",
+        "helm template x ./chart --set foo={bar}",
+    ],
+)
+def test_detects_helm_read(cmd: str) -> None:
+    from turnstone.core.bash_readonly import bash_helm_read_command
+
+    assert bash_helm_read_command(cmd) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "helm install x ./chart",
+        "helm upgrade x ./chart",
+        "helm uninstall x",
+        "helm template x ./chart --post-renderer=sh",
+        "helm template x ./chart --output-dir /tmp/out",
+        "helm template x ./chart --dry-run=server",
+        "helm pull csi-op/ceph-csi-drivers --untar",
+        "helm repo add csi-op https://example.com",
+        "helm template x ./chart --values /run/turnstone-secrets/k",
+        "helm dependency build ./chart",
+        "kubectl get pods",
+    ],
+)
+def test_rejects_helm_writes_and_cluster_calls(cmd: str) -> None:
+    from turnstone.core.bash_readonly import bash_helm_read_command
+
+    assert bash_helm_read_command(cmd) is False
+
+
+def test_prepare_bash_emits_helm_read_label():
+    s = _session()
+    try:
+        p = s._prepare_bash("c1", {"command": "helm template test ./chart -f /tmp/v.yaml"})
+        assert p["approval_label"] == "bash:helm_read"
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # a redirection that can write/read through the shell is not auto-approved
+        "kubectl get pods && echo hi > /etc/x",
+        "kubectl get pods > /tmp/out.txt",
+        "kubectl get pods | head -3 < /tmp/in",
+    ],
+)
+def test_kubectl_read_refuses_unsafe_redirections(cmd: str) -> None:
+    assert bash_kubectl_read_command(cmd) is False
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "kubectl get pods 2>&1 | head -3",
+        "kubectl get pods 2>/dev/null | grep -E 'nodeplugin|NAME'",
+    ],
+)
+def test_kubectl_read_allows_safe_stderr_redirections(cmd: str) -> None:
+    assert bash_kubectl_read_command(cmd) is True
+
+
+def test_helm_read_refuses_unsafe_redirections() -> None:
+    from turnstone.core.bash_readonly import bash_helm_read_command
+
+    assert bash_helm_read_command("helm template x ./chart > /tmp/out") is False
+    assert bash_helm_read_command("helm template x ./chart 2>&1 | grep -c y") is True
