@@ -190,3 +190,28 @@ def test_allows_relative_globs_without_dot_segments(cmd: str) -> None:
 )
 def test_refuses_dot_segment_and_absolute_globs(cmd: str) -> None:
     assert is_safe_read_only_bash(cmd) is False
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # a grep pattern for a Go struct tag: escaped quotes inside double quotes
+        'grep -rn "yaml:\\"storage\\"" pkg/',
+        'grep -rn "yaml:\\"storage\\"\\|Storage " /workspace/x.go | head -5',
+        'echo "say \\"hi\\""',
+    ],
+)
+def test_allows_escaped_double_quote_in_double_quotes(cmd: str) -> None:
+    assert is_safe_read_only_bash(cmd) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'echo "a$b"',  # expansion still refused (fail closed)
+        'echo "a`b"',
+        'echo "a\\\\b"',
+    ],
+)
+def test_still_refuses_expansion_and_backslash_inside_double_quotes(cmd: str) -> None:
+    assert is_safe_read_only_bash(cmd) is False

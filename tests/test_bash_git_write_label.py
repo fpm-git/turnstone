@@ -382,3 +382,60 @@ def test_helm_read_refuses_unsafe_redirections() -> None:
 
     assert bash_helm_read_command("helm template x ./chart > /tmp/out") is False
     assert bash_helm_read_command("helm template x ./chart 2>&1 | grep -c y") is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # a sed address range in single quotes: the quoted text is a program
+        # expression, not a filesystem path (a real 2026-12-31 false positive)
+        "sed -n '/^  storage:/,/^  [a-z]/p' values.yaml",
+        "grep -n '/^networkPolicy:/,/^[a-z]/p' /workspace/x",
+        # a single-quoted path is a literal argument, not a path the shell expands
+        "cat '/home/jonathon/git/x'",
+    ],
+)
+def test_outside_workspace_ignores_single_quoted_text(cmd: str) -> None:
+    assert bash_references_outside_workspace(cmd) is False
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'cat "/home/jonathon/git/x"',  # double-quoted still scanned (shell expands)
+        "echo $(cat /opt/x)",  # substitution still scanned
+        "ls /etc/hosts",
+    ],
+)
+def test_outside_workspace_still_matches_unquoted_and_double_quoted(cmd: str) -> None:
+    assert bash_references_outside_workspace(cmd) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # a multi-line helm render with line continuations and --set chart data
+        "helm template t . \\\n  --set deploymentMode=Distributed \\\n  --set 'loki.rulerConfig.storage.local.directory=/etc/loki/rules/fake'",
+        "helm template t . --set 'loki.storage.bucketNames.chunks=chunks'",
+        "helm template t . --set foo=/etc/passwd",  # chart DATA, not a read
+    ],
+)
+def test_detects_helm_read_with_set_data_and_continuations(cmd: str) -> None:
+    from turnstone.core.bash_readonly import bash_helm_read_command
+
+    assert bash_helm_read_command(cmd) is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "helm template t ./chart -f /run/turnstone-secrets/x",
+        "helm template t ./chart --values /etc/passwd",
+        "helm template t ./chart --set-file foo=/etc/passwd",
+        "helm template t ./chart --set",  # a value flag with no value
+    ],
+)
+def test_rejects_helm_read_that_reads_a_sensitive_file(cmd: str) -> None:
+    from turnstone.core.bash_readonly import bash_helm_read_command
+
+    assert bash_helm_read_command(cmd) is False

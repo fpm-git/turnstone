@@ -119,10 +119,18 @@ def tokenize_strict_posix(cmd: str) -> list[Token] | None:
                         # POSIX: inside double quotes a backslash is only special
                         # before $, `, ", \ and newline. Any other sequence (e.g.
                         # the grep BRE alternation ``\|``) is two literal chars,
-                        # so it is passed through verbatim. The special cases are
-                        # refused rather than interpreted (fail closed).
+                        # so it is passed through verbatim.
                         nxt = cmd[j + 1] if j + 1 < n else ""
-                        if nxt in ("", "$", "`", '"', "\\", "\n", "\r"):
+                        if nxt == '"':
+                            # a literal double quote inside the quoted span
+                            # (grep patterns for Go struct tags, e.g.
+                            # "yaml:\"storage\""). The quote does NOT close the
+                            # span - it is data. Consume both chars verbatim.
+                            j += 2
+                            continue
+                        # $ ` \ and newline stay refused rather than interpreted
+                        # (fail closed).
+                        if nxt in ("", "$", "`", "\\", "\n", "\r"):
                             return None
                         j += 2
                         continue
@@ -1241,6 +1249,9 @@ _STORAGE_PREFIXES = (
 )
 
 
+_OUTSIDE_PATH_RE = re.compile(r"(?<![\w./-])/[A-Za-z0-9._~@%+=:,][A-Za-z0-9._~@%+=:/,-]*")
+
+
 def bash_references_outside_workspace(command: str) -> bool:
     """True iff the command lexically names an absolute path outside the pod's own storage.
 
@@ -1252,20 +1263,32 @@ def bash_references_outside_workspace(command: str) -> bool:
     false positive only costs a deterministic deny, never an approval.
     Relative paths, ``~`` and env vars are NOT matched (they resolve inside
     the workspace or are handled by the read-only validator).
+
+    The scan skips **single-quoted** text: inside '...' the shell expands
+    nothing, so a quoted operand like ``sed -n '/^a/,/^b/p'`` is a literal
+    program expression, not a path. That was a real false positive (2026-12-31
+    production run: three legitimate sed/grep reads denied as
+    ``/^...` + ``/p``). A path the shell actually acts on is unquoted, in
+    double quotes (which the shell expands), or a ``$()`` substitution --
+    all of those are still scanned.
     """
-    for match in re.finditer(r"(?<![\w./-])/[A-Za-z0-9._~@%+=:,][A-Za-z0-9._~@%+=:/,-]*", command):
-        path = match.group(0)
-        if any(
-            path == p or path.startswith(p if p.endswith("/") else p + "/")
-            for p in _STORAGE_PREFIXES
-        ):
+    for match in re.finditer(r"""'[^']*'|"[^"]*"|[^'"]+""", command):
+        chunk = match.group(0)
+        if chunk.startswith("'"):
             continue
-        # anything under /run or /var/run is pod runtime/config territory
-        # (kubeconfigs, secrets) — never "a path that cannot exist", so it is
-        # not this label's business; the read-only validator already gates it.
-        if path.startswith(("/run/", "/run", "/var/run/")):
-            continue
-        return True
+        for sub in _OUTSIDE_PATH_RE.finditer(chunk):
+            path = sub.group(0)
+            if any(
+                path == p or path.startswith(p if p.endswith("/") else p + "/")
+                for p in _STORAGE_PREFIXES
+            ):
+                continue
+            # anything under /run or /var/run is pod runtime/config territory
+            # (kubeconfigs, secrets) — never "a path that cannot exist", so it is
+            # not this label's business; the read-only validator already gates it.
+            if path.startswith(("/run/", "/run", "/var/run/")):
+                continue
+            return True
     return False
 
 
@@ -1408,6 +1431,15 @@ def _shell_words(command: str) -> tuple[list[list[tuple[str, bool]]], list[str]]
         if ch in (" ", "\t"):
             flush_word()
             i += 1
+            continue
+        if ch == "\\" and i + 1 < n and command[i + 1] in ("\n", "\r"):
+            # a shell line continuation: backslash-newline is removed before
+            # tokenizing, so the continued line is part of the same command
+            # (multi-line ``helm template ... \`` forms). Skip it and any
+            # leading whitespace of the continuation line.
+            i += 2
+            while i < n and command[i] in (" ", "\t"):
+                i += 1
             continue
         if ch in ("\n", "\r", ";", "|", "&"):
             # every separator ends a segment; a doubled one (``&&``, ``||``)
@@ -1631,6 +1663,10 @@ _HELM_READ_VAL_FLAGS = frozenset(
         "--strict",
     }
 )
+# Value flags whose argument is chart data (a Go template value), not a file
+# helm reads: ``--set foo=/etc/loki/rules/fake`` is a rendered setting, NOT a
+# sensitive path, so the sensitive-path check must not apply to its value.
+_HELM_DATA_VAL_FLAGS = frozenset({"--set", "--set-string"})
 _HELM_WRITE_OR_EXEC_FLAGS = (
     "--post-renderer",
     "--output-dir",
@@ -1709,12 +1745,17 @@ def bash_helm_read_command(command: str) -> bool:
                         continue
                     flag, sep, val = tok.partition("=")
                     if flag in _HELM_READ_VAL_FLAGS:
-                        if sep and _is_sensitive_path(val):
+                        # ``--flag=value`` carries its value inline; the spaced
+                        # ``--flag value`` form takes the next word. A value flag
+                        # with no value at all is rejected.
+                        if sep:
+                            if flag not in _HELM_DATA_VAL_FLAGS and _is_sensitive_path(val):
+                                return False
+                            i += 1
+                            continue
+                        if i + 1 >= len(words):
                             return False
-                        i += 1
-                        continue
-                    if tok in _HELM_READ_VAL_FLAGS:
-                        if i + 1 >= len(words) or _is_sensitive_path(words[i + 1]):
+                        if flag not in _HELM_DATA_VAL_FLAGS and _is_sensitive_path(words[i + 1]):
                             return False
                         i += 2
                         continue
