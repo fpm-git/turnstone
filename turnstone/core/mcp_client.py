@@ -9835,6 +9835,36 @@ class MCPClientManager:
         if session is None:
             session = self._cb_auto_reconnect(server_name)
 
+        result = self._call_static_tool_once(
+            server_name, original_name, arguments, timeout, session
+        )
+        if _is_auth_failure_result(result) and self._static_has_secret_headers(server_name):
+            # A ``secret://`` header (a rotated credential behind the server's
+            # Authorization) is resolved once at connect and held for the life
+            # of the session. When the credential rotates and the old value
+            # expires, the server answers with ``isError`` + an upstream 401 (a
+            # successful JSON-RPC result, so the transport never evicts and the
+            # stale header is replayed forever). Re-resolve + reconnect once and
+            # retry the call: reconnect_sync invalidates the secret cache and
+            # rebuilds the connection.
+            self.reconnect_sync(server_name)
+            state = self._static_servers.get(server_name)
+            retry_session = state.session if state is not None else None
+            if retry_session is not None:
+                result = self._call_static_tool_once(
+                    server_name, original_name, arguments, timeout, retry_session
+                )
+        return result
+
+    def _call_static_tool_once(
+        self,
+        server_name: str,
+        original_name: str,
+        arguments: dict[str, Any] | None,
+        timeout: int,
+        session: Any,
+    ) -> mcp_types.CallToolResult:
+        """One static-path ``tools/call`` on *session*, with the breaker bookkeeping."""
         future = self._submit_root(
             lambda: self._static_session_op(
                 server_name,
@@ -9857,6 +9887,14 @@ class MCPClientManager:
 
         self._cb_record_success(server_name)
         return result
+
+    def _static_has_secret_headers(self, server_name: str) -> bool:
+        """True if *server_name* has an MCP header holding a ``secret://`` reference."""
+        from turnstone.core.secret_refs import has_reference
+
+        cfg = self._server_configs.get(server_name) or {}
+        headers = cfg.get("headers")
+        return isinstance(headers, dict) and has_reference(headers)
 
     async def _call_tool_with_header_retry(
         self,
@@ -11977,6 +12015,42 @@ def _is_structured_error(result: str) -> bool:
         return False
     code = err.get("code")
     return isinstance(code, str) and code.startswith("mcp_")
+
+
+_AUTH_FAILURE_MARKERS = (
+    "401",
+    "403",
+    "bad credentials",
+    "requires authentication",
+    "requires authorization",
+    "unauthorized",
+    "forbidden",
+)
+
+
+def _is_auth_failure_result(result: mcp_types.CallToolResult) -> bool:
+    """True if a tool result reports an HTTP auth failure (401/403, bad credentials).
+
+    An MCP server that proxies a REST API (github-mcp does) answers a rejected
+    bearer token as a *successful* JSON-RPC result whose ``isError`` flag is set
+    and whose text names the upstream status - not as an HTTP 401 on the MCP
+    request itself. So the transport never sees a 401: the session is not
+    evicted, and a header that was resolved once at connect (a ``secret://``
+    reference, e.g. a rotated GitHub App installation token) keeps being
+    replayed. ``call_tool_sync`` detects this, re-resolves + reconnects once and
+    retries the call.
+    """
+    if not getattr(result, "is_error", False):
+        return False
+    texts = [
+        str(getattr(item, "text", ""))
+        for item in (getattr(result, "content", None) or [])
+        if getattr(item, "text", None)
+    ]
+    blob = " ".join(texts).lower()
+    if not blob:
+        return False
+    return any(marker in blob for marker in _AUTH_FAILURE_MARKERS)
 
 
 def _build_consent_url(

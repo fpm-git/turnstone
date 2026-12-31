@@ -7691,3 +7691,69 @@ class TestMcpV2ProtocolFeatures:
         asyncio.run(store.view(("srv", "u1")).clear())
         assert store.get(first) is None
         assert store.get(second) is entry
+
+
+class TestAuthFailureResultRetry:
+    """A secret:// header is resolved once at connect; on an auth-failure tool
+    result (401/403 as an isError result, not an HTTP 401 on the MCP request)
+    the static path re-resolves + reconnects once and retries the call."""
+
+    @staticmethod
+    def _auth_error_result() -> Any:
+        return mcp_types.CallToolResult(
+            content=[
+                mcp_types.TextContent(
+                    type="text",
+                    text="failed to get commit: GET https://api.github.com/x: 401 Bad credentials []",
+                )
+            ],
+            is_error=True,
+        )
+
+    def test_detects_auth_failure_result(self):
+        from turnstone.core.mcp_client import _is_auth_failure_result
+
+        assert _is_auth_failure_result(self._auth_error_result()) is True
+        ok = mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="success")], is_error=False
+        )
+        assert _is_auth_failure_result(ok) is False
+
+    def test_auth_failure_with_secret_headers_reconnects_and_retries(self):
+        cfg = {
+            "type": "streamable-http",
+            "url": "http://srv.test/mcp",
+            "headers": {"Authorization": "secret://file/run/secrets/token"},
+        }
+        mgr = MCPClientManager({"srv": cfg})
+        first = MagicMock(name="session1")
+        first.call_tool = MagicMock(return_value="sentinel")
+        _seed_static_state(mgr, "srv", session=first)
+        mgr._loop = MagicMock()
+        mgr._tool_map["mcp__srv__get"] = ("srv", "get")
+
+        retried = mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="ok")], is_error=False
+        )
+        calls = {"n": 0}
+
+        def _dispatch(coro, *_a, **_k):
+            if inspect.iscoroutine(coro):
+                coro.close()
+            fut = MagicMock()
+
+            def _result(timeout=None):
+                calls["n"] += 1
+                return self._auth_error_result() if calls["n"] == 1 else retried
+
+            fut.result.side_effect = _result
+            fut.exception.return_value = None
+            return fut
+
+        with (
+            patch("asyncio.run_coroutine_threadsafe", new=_dispatch),
+            patch.object(mgr, "reconnect_sync", return_value={"connected": True}) as recon,
+        ):
+            mgr.call_tool_sync("mcp__srv__get", {}, timeout=5)
+        assert recon.called
+        assert calls["n"] == 2
