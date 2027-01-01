@@ -7,6 +7,8 @@ the same PR as any change to a listed item.
 | Area | Files | Purpose | Exit strategy |
 | --- | --- | --- | --- |
 | Read-only Bash policy | `turnstone/core/bash_readonly.py`, `turnstone/core/judge.py`, `turnstone/core/session.py` | Deterministic fail-closed command and path allowlist with `bash:read_only` approval labels | Upstream the parser; retain only deployment policy afterward |
+| Bash approval labels | `turnstone/core/bash_readonly.py`, `turnstone/core/session.py` | The further deterministic labels `bash:kubectl_read`, `bash:helm_read`, `bash:git_write`, `bash:outside_workspace` and `bash:typed_tool`, emitted by `_prepare_bash` instead of the literal `bash` | Upstream the classifier; retain only deployment policy afterward |
+| Approval observability and policy contract | `turnstone/core/decision_audit.py`, `turnstone/core/policy_contract.py`, `turnstone/core/session.py`, console/server routes | Per-call `tool.decision` records, the policy contract on `/health`, the separate `/ready` readiness gate, and `POST /v1/api/admin/policies/simulate` | Upstream as a unit |
 | Sensitive writes | `turnstone/core/session.py` | Emit `write_file:sensitive` for paths requiring explicit approval | Upstream or retain as a thin hook |
 | LiteLLM discovery | `turnstone/core/model_registry.py` | Discover wildcard model IDs and context-window metadata from a LiteLLM gateway | Upstream the provider behavior |
 | Slack operations | `turnstone/channels/slack/` | Auto-link users and create workstreams for configured alert channels | Convert to supported configuration or upstream |
