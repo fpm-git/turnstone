@@ -193,12 +193,18 @@ into its successor's trajectory.
 
 ## Tool Approval Flow
 
-**Auto-approved** (no user confirmation needed at runtime):
+**Auto-approved** (the tool's `_prepare_*` sets `needs_approval=False`, so the
+call never reaches the approval gate at all):
 - `read_file` -- reads files, no side effects
 - `search` -- grep-style search, no side effects
+- `diff` -- compares file contents
 - `memory` -- structured persistent memory (save/get/search/delete/list)
 - `recall` -- searches conversation history
 - `notify` -- sends notifications to linked channels (time-sensitive, auto-approved for urgency)
+- `tool_search` -- discovers deferred tool schemas
+- `bash_output`, `kill_shell` -- read / terminate a background shell
+- `inspect_workstream`, `list_workstreams`, `list_nodes`, `wait_for_workstream` -- workstream introspection
+- `skills` `find`/`get` -- skill catalog reads
 
 **Requires user confirmation** (write operations, network access, side effects):
 - `bash` -- arbitrary command execution
@@ -216,6 +222,11 @@ decides which of the two applies, for a session's own calls and for its task
 agents' calls alike. A call that needs approval then goes through the same gate
 from both: tool policies, auto-approve lists, "Always" grants, Smart Approvals,
 then a person.
+
+The full decision path — the order the gate settles a batch in, the
+`approval_label` each tool emits, the deterministic bash labels, the required
+policy rows and the decision records — is
+[docs/approval-gates.md](approval-gates.md).
 
 ---
 

@@ -12,10 +12,12 @@ wrappers in `bin/`.
 
 Every successful build publishes:
 
-- `ghcr.io/fpm-git/turnstone-ops:<turnstone-version>` - current build for that version
-- `ghcr.io/fpm-git/turnstone-ops:<turnstone-version>-<revision>` - the fork `main`
-  commit that was built (immutable source tag)
-- `ghcr.io/fpm-git/turnstone-ops:latest` - latest build
+- `ghcr.io/fpm-git/turnstone-ops:<turnstone-version>-sha-<short-revision>` - the
+  fork `main` commit that was built (immutable source tag; pushed first)
+- `ghcr.io/fpm-git/turnstone-ops:<turnstone-version>-fpm` - the current build
+  for that version (mutable, promoted only after the smoke test and Cosign
+  verification)
+- `ghcr.io/fpm-git/turnstone-ops:latest` - the same build
 
 Deployments pin the digest shown in the job summary. Images are signed with
 Cosign (keyless) and include an SPDX SBOM attestation.
@@ -65,8 +67,9 @@ leading `v` (the Dockerfile adds it for the release URL).
 
 ## Fork-only changes (not upstream)
 
-Source changes in this fork (the upstream base is pulled in by the scheduled
-merge; these commits sit on top of it):
+Source changes in this fork. Upstream is merged manually (a `turnstone/` branch,
+`git merge --no-ff upstream/main`, opened as a PR - there is no scheduled sync),
+so these commits sit on top of the last manual merge:
 
 - **LiteLLM model discovery** (`turnstone/core/model_registry.py`): a
   `[models.*]` entry with `model = "*"` and `discover = true` turns every
@@ -217,6 +220,10 @@ merge; these commits sit on top of it):
   expression in this fork uses comparison and multiplication, not the
   vulnerable divide/modulo operations. Remove the ignore after the fixed
   Pillow release is locked.
+- **Approval-gate documentation:** the current decision path and the full
+  label vocabulary (including every `bash:*` label added since 2026-12-24) are
+  documented in [`docs/approval-gates.md`](../docs/approval-gates.md). The
+  notes below are the change history.
 - **Deterministic read-only bash label + sensitive-write label (2026-12-24)**
   - `turnstone/core/bash_readonly.py` (new): a fail-closed strict-POSIX-subset
     lexer (`tokenize_strict_posix`) plus a closed per-command flag/path

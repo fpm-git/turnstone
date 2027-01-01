@@ -154,7 +154,7 @@ with TurnstoneServer("http://localhost:8080", token="tok_xxx") as client:
 
 ## Tools
 
-Built-in tools for shell, files, search, web, memory, notifications, and autonomous sub-agents — plus external tools via [MCP](https://modelcontextprotocol.io/) with native deferred loading. See [docs/tools.md](docs/tools.md) for the full reference, [docs/mcp-registry.md](docs/mcp-registry.md) for MCP configuration, and [MCP authentication](docs/mcp-oauth.md) for auth choices and remote Docker/GitHub OAuth setup.
+Built-in tools for shell, files, search, web, memory, notifications, and autonomous sub-agents — plus external tools via [MCP](https://modelcontextprotocol.io/) with native deferred loading. See [docs/tools.md](docs/tools.md) for the full reference, [docs/mcp-registry.md](docs/mcp-registry.md) for MCP configuration, and [MCP authentication](docs/mcp-oauth.md) for auth choices and remote Docker/GitHub OAuth setup. For how a tool call is auto-approved, denied, or sent to a person, see [docs/approval-gates.md](docs/approval-gates.md).
 
 ## Architecture
 
