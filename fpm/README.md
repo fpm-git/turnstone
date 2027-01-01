@@ -220,6 +220,10 @@ so these commits sit on top of the last manual merge:
   expression in this fork uses comparison and multiplication, not the
   vulnerable divide/modulo operations. Remove the ignore after the fixed
   Pillow release is locked.
+- **Approval-gate documentation:** the current decision path and the full
+  label vocabulary (including every `bash:*` label added since 2026-12-24) are
+  documented in [`docs/approval-gates.md`](../docs/approval-gates.md). The
+  notes below are the change history.
 - **Deterministic read-only bash label + sensitive-write label (2026-12-24)**
   - `turnstone/core/bash_readonly.py` (new): a fail-closed strict-POSIX-subset
     lexer (`tokenize_strict_posix`) plus a closed per-command flag/path

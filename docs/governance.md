@@ -64,6 +64,9 @@ Admin-defined rules that control tool execution:
   the policies cannot be read, every call in the batch that needs approval is refused
   and the model is told to try again. A web search that the model's provider runs itself
   is not a tool call, so no policy reaches it.
+- See [approval-gates.md](approval-gates.md) for the full decision order, the
+  `approval_label` vocabulary (including the deterministic `bash:*` labels), the
+  required rows and the decision records.
 - **MCP granular policies**: MCP resources and prompts are evaluated using their
   `approval_label` for fine-grained control:
   - Resource reads: `mcp_resource__{uri}` (e.g., `mcp_resource__file:///docs/*` to allow,
